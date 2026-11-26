@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>RDMA-Aware Remote Buffer Extension for ceph::bufferlist: Design Document</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    color: #1f2328;
+    background: #ffffff;
+    padding: 32px 16px 64px;
+  }
+  .page { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
+  h2 { font-size: 17px; font-weight: 700; margin: 32px 0 10px; border-bottom: 1px solid #e5e7eb; padding-bottom: 6px; }
+  h3 { font-size: 14px; font-weight: 700; margin: 20px 0 6px; color: #1f2328; }
+  h4 { font-size: 13px; font-weight: 600; margin: 14px 0 4px; color: #57606a; text-transform: uppercase; letter-spacing: 0.04em; }
+  p { margin-bottom: 10px; }
+  ul, ol { margin: 6px 0 10px 20px; }
+  li { margin-bottom: 3px; }
+  code {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: 12px;
+    background: #f7f8fa;
+    border: 1px solid #e5e7eb;
+    border-radius: 3px;
+    padding: 1px 5px;
+  }
+  pre {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: 12px;
+    background: #f7f8fa;
+    border: 1px solid #e5e7eb;
+    border-radius: 4px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    margin: 10px 0 14px;
+    line-height: 1.5;
+  }
+  .subtitle { color: #57606a; font-size: 13px; margin-bottom: 24px; }
+  .callout {
+    border-left: 3px solid #3b82d4;
+    background: #f7f8fa;
+    padding: 10px 14px;
+    margin: 12px 0;
+    border-radius: 0 4px 4px 0;
+  }
+  .callout.warn { border-left-color: #d97706; }
+  .callout.ok   { border-left-color: #16a34a; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    margin: 10px 0 16px;
+  }
+  th {
+    background: #f7f8fa;
+    border: 1px solid #e5e7eb;
+    padding: 6px 10px;
+    text-align: left;
+    font-weight: 600;
+    color: #57606a;
+  }
+  td {
+    border: 1px solid #e5e7eb;
+    padding: 5px 10px;
+    vertical-align: top;
+  }
+  tr:nth-child(even) td { background: #fafbfc; }
+  .tag {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 10px;
+    margin-right: 3px;
+  }
+  .tag-blue   { background: #dbeafe; color: #1e40af; }
+  .tag-green  { background: #dcfce7; color: #15803d; }
+  .tag-amber  { background: #fef3c7; color: #92400e; }
+  .tag-red    { background: #fee2e2; color: #991b1b; }
+  .design-box {
+    border: 1px solid #e5e7eb;
+    border-radius: 6px;
+    padding: 14px 16px;
+    margin-bottom: 18px;
+    background: #fcfcfd;
+  }
+  .toc {
+    background: #f7f8fa;
+    border: 1px solid #e5e7eb;
+    border-radius: 4px;
+    padding: 12px 16px;
+    margin-bottom: 28px;
+  }
+  .toc ul { margin: 4px 0 0 16px; }
+  .toc li { margin-bottom: 2px; font-size: 13px; }
+  footer {
+    margin-top: 48px;
+    padding-top: 14px;
+    border-top: 1px solid #e5e7eb;
+    text-align: center;
+    font-size: 12px;
+    color: #57606a;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <h1>RDMA-Aware Remote Buffer Extension for ceph::bufferlist</h1>
+  <p class="subtitle">Architecture and Detailed Design Document for Polymorphic Remote Buffer Encapsulation, API Safety Analysis, and Asynchronous RDMA Read/Write Interfaces.</p>
+
+  <div class="toc">
+    <strong>Contents</strong>
+    <ul>
+      <li><a href="#section-1">1. Approach &amp; Planning</a></li>
+      <li><a href="#section-2">2. API Analysis: Supported vs. Unsupported on Remote Buffers</a></li>
+      <li><a href="#section-3">3. Performance vs. Integrity Strategy</a></li>
+      <li><a href="#section-4">4. Detailed Design &amp; Interfaces</a></li>
+      <li><a href="#section-5">5. Test &amp; Validation Strategy</a></li>
+      <li><a href="#section-6">6. RDMA Local Buffer Pool: Pinned &amp; Registered Memory</a>
+        <ul>
+          <li><a href="#section-6-1">6.1 Motivation &amp; Requirements</a></li>
+          <li><a href="#section-6-2">6.2 Relationship to Existing Code</a></li>
+          <li><a href="#section-6-3">6.3 Architecture Overview</a></li>
+          <li><a href="#section-6-4">6.4 Buddy Allocator Design</a></li>
+          <li><a href="#section-6-5">6.5 Detailed Class Interfaces</a></li>
+          <li><a href="#section-6-6">6.6 Integration with bufferlist</a></li>
+          <li><a href="#section-6-7">6.7 Lifecycle &amp; Thread Safety</a></li>
+          <li><a href="#section-6-8">6.8 Configuration Parameters</a></li>
+          <li><a href="#section-6-9">6.9 Test &amp; Validation Strategy</a></li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+
+  <h2 id="section-1">1. Approach &amp; Planning</h2>
+
+  <h3>Goal</h3>
+  <p>
+    Extend <code>ceph::bufferlist</code> to polymorphically encapsulate remote RDMA data buffers (tokens) so that RDMA buffer handles can pass through existing Ceph APIs and pipelines as standard <code>bufferlist</code> instances, while providing asynchronous read/write interfaces to transfer data on-demand and preserving high-performance memory integrity across both Classic and Crimson architectures.
+  </p>
+
+  <h3>Problem Statement</h3>
+  <p>
+    In Ceph's distributed architecture, data payload transfers between clients, primary OSDs, secondary OSDs, and storage backends (e.g., BlueStore/KernelDevice) rely on <code>ceph::bufferlist</code>. When integrating RDMA networks to achieve zero-copy I/O:
+  </p>
+  <ul>
+    <li>Data buffers are frequently represented on remote endpoints by RDMA memory tokens (remote address <code>raddr</code>, memory key <code>rkey</code>, and length).</li>
+    <li>Existing Ceph subsystems pass <code>bufferlist</code> objects across dozens of intermediate layers (e.g., messenger routing, peering pipelines, op queues, object store interfaces) that do not inspect the actual byte contents but merely forward, slice, or inspect buffer lengths.</li>
+    <li>Requiring every intermediate interface to accept separate RDMA token structs alongside or in place of <code>bufferlist</code> creates widespread interface churn across the codebase.</li>
+    <li>Conversely, if a remote RDMA buffer is encapsulated as a <code>bufferlist</code>, functions that attempt direct synchronous host CPU byte access (such as <code>c_str()</code>, <code>operator*</code>, <code>crc32c()</code>, or POSIX I/O) will cause invalid memory access (e.g. segfaults or corrupted state) if not guarded.</li>
+  </ul>
+
+  <h3>Scope</h3>
+  <div class="design-box">
+    <h4>In Scope</h4>
+    <ul>
+      <li><strong>Polymorphic <code>buffer::raw</code> Extension:</strong> Subclass <code>buffer::raw</code> with <code>raw_remote_rdma</code> to encapsulate remote token metadata (<code>raddr</code>, <code>rkey</code>, length) and transport contexts without local byte allocation.</li>
+      <li><strong>Bufferlist Factory API:</strong> Add <code>bufferlist::create_remote_rdma(...)</code> and <code>buffer::create_remote_rdma(...)</code> for constructing remote buffer instances.</li>
+      <li><strong>Asynchronous Remote Read/Write APIs:</strong> Provide asynchronous APIs <code>read_remote_async()</code> and <code>write_remote_async()</code> on <code>bufferlist</code> supporting:
+        <ul>
+          <li><strong>Classic:</strong> Callback-based completion (<code>std::function&lt;void(int)&gt;</code>).</li>
+          <li><strong>Crimson:</strong> Seastar future-returning wrappers (<code>seastar::future&lt;bufferlist&gt;</code>).</li>
+        </ul>
+      </li>
+      <li><strong>API Safety &amp; Integrity vs. Performance:</strong> Categorize all <code>bufferlist</code> and <code>buffer::ptr</code> APIs into supported (metadata/slicing) and unsupported (byte-access) functions. Implement guarded assertions (<code>ceph_assert</code> / debug checks) without penalizing local buffer fast-path hot loops.</li>
+      <li><strong>Heterogeneous Bufferlist Handling:</strong> Handle multi-buffer bufferlists that mix local buffers (e.g. op headers) and remote RDMA buffers.</li>
+    </ul>
+  </div>
+
+  <h2 id="section-2">2. API Analysis: Supported vs. Unsupported on Remote Buffers</h2>
+
+  <p>
+    An analysis of <code>ceph::bufferlist</code>, <code>buffer::ptr</code>, and <code>buffer::iterator</code> yields two distinct categories of operations:
+  </p>
+
+  <table>
+    <thead>
+      <tr>
+        <th style="width: 48%;">Category A: Supported on Remote Buffers (Metadata / Slicing)</th>
+        <th style="width: 52%;">Category B: Unsupported (Requires CPU Host Bytes)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>
+          <span class="tag tag-green">Supported</span> <strong>Introspection</strong><br/>
+          <code>length()</code>, <code>size()</code>, <code>get_num_buffers()</code>, <code>empty()</code>, <code>get_wasted_space()</code>
+        </td>
+        <td>
+          <span class="tag tag-red">Unsupported</span> <strong>Pointer &amp; Byte Access</strong><br/>
+          <code>c_str()</code>, <code>operator[]</code>, <code>*iterator</code> (<code>operator*</code>), <code>to_str()</code>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <span class="tag tag-green">Supported</span> <strong>List Topology &amp; Appending</strong><br/>
+          <code>push_back(ptr)</code>, <code>push_front(ptr)</code>, <code>append(ptr)</code>, <code>append(bl)</code>, <code>claim_append()</code>, <code>share()</code>, <code>swap()</code>, <code>clear()</code>
+        </td>
+        <td>
+          <span class="tag tag-red">Unsupported</span> <strong>Checksums &amp; Comparisons</strong><br/>
+          <code>crc32c()</code>, <code>contents_equal()</code>, <code>operator==</code>, <code>operator&lt;</code>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <span class="tag tag-green">Supported</span> <strong>Sub-slicing &amp; Substr</strong><br/>
+          <code>substr_of(bl, off, len)</code>, <code>splice(off, len)</code><br/>
+          <em>(Adjusts pointer offsets: <code>raddr + _off</code>)</em>
+        </td>
+        <td>
+          <span class="tag tag-red">Unsupported</span> <strong>Data Copies &amp; Contiguity</strong><br/>
+          <code>copy()</code>, <code>copy_out()</code>, <code>copy_in()</code>, <code>obtain_contiguous_space()</code>, <code>contiguous_appender</code>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <span class="tag tag-green">Supported</span> <strong>Iterators (Navigation)</strong><br/>
+          <code>begin()</code>, <code>end()</code>, <code>cbegin()</code>, <code>seek()</code>, <code>get_off()</code>, <code>get_remaining()</code>
+        </td>
+        <td>
+          <span class="tag tag-red">Unsupported</span> <strong>Buffer Mutations &amp; Zeroing</strong><br/>
+          <code>zero()</code>, <code>append_zero()</code>, <code>prepend_zero()</code>, <code>append_hole()</code>, <code>append(char*, len)</code>
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <span class="tag tag-green">Supported</span> <strong>Remote Transfers &amp; Queries</strong><br/>
+          <code>is_remote()</code>, <code>is_all_remote()</code>, <code>read_remote_async()</code>, <code>write_remote_async()</code>
+        </td>
+        <td>
+          <span class="tag tag-red">Unsupported</span> <strong>Rebuilds, Alignment &amp; POSIX I/O</strong><br/>
+          <code>rebuild()</code>, <code>rebuild_aligned()</code>, <code>is_page_aligned()</code>, <code>prepare_iov()</code>, <code>prepare_iovs()</code>, <code>write_fd()</code>, <code>read_fd()</code>, <code>send_fd()</code>, <code>recv_fd()</code>, <code>hexdump()</code>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 id="section-3">3. Performance vs. Integrity Strategy</h2>
+
+  <div class="callout">
+    <strong>Core Principle:</strong> Preserve absolute zero-overhead execution for local buffers in hot loops, while guaranteeing that invalid usage of remote buffers immediately trips deterministic asserts rather than causing silent data corruption.
+  </div>
+
+  <ul>
+    <li>
+      <strong>Zero Virtual Dispatch Overhead for Local Buffers:</strong> 
+      <code>ptr::c_str()</code> returns <code>_raw-&gt;data + _off</code> directly. Because <code>_raw-&gt;data</code> remains a direct member on <code>buffer::raw</code>, local buffer access incurs zero virtual dispatch and no additional branching in optimized builds.
+    </li>
+    <li>
+      <strong>Null-Pointer Poisoning on Remote Buffers:</strong>
+      <code>raw_remote_rdma</code> initializes its base pointer as <code>raw(nullptr, len)</code>. Any rogue direct dereference of <code>c_str()</code> immediately triggers a hardware page fault rather than referencing invalid memory.
+    </li>
+    <li>
+      <strong>Guarded Non-Inline Assertions:</strong>
+      High-level non-inline operations (e.g. <code>bl.c_str()</code>, <code>bl.crc32c()</code>, <code>bl.rebuild()</code>, <code>bl.prepare_iov()</code>) include explicit <code>ceph_assert(!is_remote())</code> checks to provide clear, actionable diagnostic failures during development and testing.
+    </li>
+  </ul>
+
+  <h2 id="section-4">4. Detailed Design &amp; Interfaces</h2>
+
+  <h3>4.1 Transport Abstraction &amp; Completion Types</h3>
+  <pre><code>namespace ceph::buffer {
+
+/// Generic completion callback: returns 0 on success or -errno on error
+using remote_completion_cb = std::function&lt;void(int r)&gt;;
+
+/// Abstract transport context provided by RDMA messenger layer
+class RemoteTransportContext {
+public:
+  virtual ~RemoteTransportContext() = default;
+
+  /// Post asynchronous RDMA Read: remote token -> local bufferlist
+  virtual void async_read(uint64_t raddr,
+                          uint32_t rkey,
+                          size_t length,
+                          bufferlist&amp; local_dest,
+                          remote_completion_cb on_complete) = 0;
+
+  /// Post asynchronous RDMA Write: local bufferlist -> remote token
+  virtual void async_write(uint64_t raddr,
+                           uint32_t rkey,
+                           size_t length,
+                           const bufferlist&amp; local_src,
+                           remote_completion_cb on_complete) = 0;
+};
+
+} // namespace ceph::buffer</code></pre>
+
+  <h3>4.2 The <code>raw_remote_rdma</code> Implementation</h3>
+  <pre><code>namespace ceph::buffer {
+
+class raw_remote_rdma : public raw {
+private:
+  uint64_t _raddr;
+  uint32_t _rkey;
+  std::shared_ptr&lt;RemoteTransportContext&gt; _transport_ctx;
+
+public:
+  raw_remote_rdma(uint64_t raddr,
+                  uint32_t rkey,
+                  unsigned len,
+                  std::shared_ptr&lt;RemoteTransportContext&gt; ctx)
+    : raw(nullptr, len),
+      _raddr(raddr),
+      _rkey(rkey),
+      _transport_ctx(std::move(ctx)) {}
+
+  ~raw_remote_rdma() override = default;
+
+  bool is_remote() const noexcept override { return true; }
+
+  uint64_t get_raddr() const noexcept { return _raddr; }
+  uint32_t get_rkey() const noexcept { return _rkey; }
+  RemoteTransportContext* get_transport_ctx() const noexcept {
+    return _transport_ctx.get();
+  }
+};
+
+} // namespace ceph::buffer</code></pre>
+
+  <h3>4.3 New <code>ceph::bufferlist</code> Public APIs</h3>
+  <pre><code>namespace ceph {
+class bufferlist {
+public:
+  // Query status
+  bool is_remote() const noexcept;
+  bool is_all_remote() const noexcept;
+
+  // Factory API: Creating Remote Bufferlists
+  static bufferlist create_remote_rdma(
+      uint64_t raddr,
+      uint32_t rkey,
+      unsigned len,
+      std::shared_ptr&lt;buffer::RemoteTransportContext&gt; ctx);
+
+  // Asynchronous RDMA Read: Remote Token -> Local bufferlist
+  void read_remote_async(bufferlist&amp; local_dest,
+                         buffer::remote_completion_cb cb) const;
+
+  // Asynchronous RDMA Write: Local bufferlist -> Remote Token
+  void write_remote_async(const bufferlist&amp; local_src,
+                          buffer::remote_completion_cb cb) const;
+
+#ifdef WITH_CRIMSON
+  // Crimson / Seastar Future Integration
+  seastar::future&lt;bufferlist&gt; read_remote() const;
+  seastar::future&lt;&gt; write_remote(bufferlist local_src) const;
+#endif
+};
+} // namespace ceph</code></pre>
+
+  <h3>4.4 Usage in Classic vs. Crimson</h3>
+  <div class="design-box">
+    <h4>Classic OSD / Client Pattern</h4>
+    <pre><code>void process_op_payload(bufferlist bl, std::function&lt;void(int)&gt; on_done) {
+  if (bl.is_remote()) {
+    auto local_bl = std::make_shared&lt;bufferlist&gt;();
+    bl.read_remote_async(*local_bl, [local_bl, on_done](int r) {
+      if (r &lt; 0) { on_done(r); return; }
+      execute_disk_write(*local_bl);
+      on_done(0);
+    });
+  } else {
+    execute_disk_write(bl);
+    on_done(0);
+  }
+}</code></pre>
+  </div>
+
+  <div class="design-box">
+    <h4>Crimson / Seastar Reactor Pattern</h4>
+    <pre><code>seastar::future&lt;&gt; process_op_payload(bufferlist bl) {
+  bufferlist local_bl;
+  if (bl.is_remote()) {
+    local_bl = co_await bl.read_remote();
+  } else {
+    local_bl = bl;
+  }
+  co_await execute_disk_write(local_bl);
+}</code></pre>
+  </div>
+
+  <h2 id="section-5">5. Test &amp; Validation Strategy</h2>
+  <ul>
+    <li><strong>Unit Tests (<code>src/test/bufferlist.cc</code>):</strong> Validate <code>create_remote_rdma()</code>, <code>substr_of()</code>, <code>splice()</code>, and offset arithmetic. Verify that <code>c_str()</code>, <code>crc32c()</code>, <code>rebuild()</code>, and <code>prepare_iov()</code> assert when invoked on remote buffers.</li>
+    <li><strong>Async Read/Write Execution:</strong> Create a <code>MockRemoteTransportContext</code> to test callback and error propagation in unit tests.</li>
+    <li><strong>Crimson Future Tests (<code>src/test/crimson/</code>):</strong> Validate <code>co_await bl.read_remote()</code> and <code>co_await bl.write_remote(src)</code> under the Seastar testing framework.</li>
+    <li><strong>Microbenchmarks:</strong> Validate that local bufferlist append and traversal operations experience zero regression in throughput and latency.</li>
+  </ul>
+
+  <!-- ============================================================ -->
+  <h2 id="section-6">6. RDMA Local Buffer Pool: Pinned &amp; Registered Memory</h2>
+
+  <h3 id="section-6-1">6.1 Motivation &amp; Requirements</h3>
+  <p>
+    RDMA operations require that every local memory buffer involved in a transfer is <em>pinned</em> (locked against paging by the OS) and <em>registered</em> with the NIC via <code>ibv_reg_mr()</code>, which returns a memory-region handle carrying a local key (<code>lkey</code>) that must accompany every send/receive work request. Registering and deregistering memory regions is expensive — it involves kernel calls, IOMMU updates, and NIC firmware interactions — so doing it per-I/O is prohibitive at line rate.
+  </p>
+  <p>
+    The solution is to pre-allocate a large, contiguous block of pinned memory at initialization time, register it once with the NIC, and then sub-allocate from that block for individual I/O operations. This is the same principle used by the existing <code>Infiniband::MemoryManager</code> in <code>src/msg/async/rdma/Infiniband.{h,cc}</code> for fixed-size messenger TX/RX buffers. The new design generalises this idea to variable-sized data-path buffers (4 KiB – 4 MiB) required for RDMA reads and writes of Ceph object payloads.
+  </p>
+
+  <div class="design-box">
+    <h4>Requirements Summary</h4>
+    <ul>
+      <li><strong>Pre-registration:</strong> All pool memory is pinned and registered with <code>ibv_reg_mr()</code> exactly once at pool initialisation.</li>
+      <li><strong>Variable size:</strong> Individual allocations range from 4 KiB to 4 MiB (matching the Ceph I/O range for client ops and replication writes).</li>
+      <li><strong>Physical contiguity within an allocation:</strong> Each allocation must map to a single contiguous physical span so that a single RDMA Work Request scatter-gather entry (<code>ibv_sge</code>) suffices. This avoids hitting the NIC's maximum-SGE limit.</li>
+      <li><strong>Power-of-two sizing:</strong> A buddy allocator is used to keep internal fragmentation acceptable and guarantee contiguity.</li>
+      <li><strong>bufferlist integration:</strong> Suballocated blocks are vended as <code>buffer::ptr</code> instances backed by a new <code>raw_rdma_local</code> subclass so they flow naturally through existing bufferlist APIs.</li>
+      <li><strong>Thread safety:</strong> Classic OSD and Crimson OSD both require concurrent access from multiple worker threads.</li>
+    </ul>
+  </div>
+
+  <h3 id="section-6-2">6.2 Relationship to Existing Code</h3>
+  <p>
+    The existing <code>Infiniband::MemoryManager</code> (and its inner <code>Cluster</code> class) provides a precedent: it allocates a flat array of fixed-size <code>Chunk</code> objects backed by a single <code>ibv_reg_mr()</code> registration, using <code>mmap(MAP_HUGETLB)</code> for the backing memory when huge pages are available. The new pool reuses this idea but replaces the fixed-size free-list with a power-of-two buddy allocator to serve variable-sized requests efficiently.
+  </p>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Existing MemoryManager::Cluster (TX/RX)</th><th>New RdmaBufferPool (data path)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Buffer size</td><td>Fixed (<code>ms_async_rdma_buffer_size</code>)</td><td>Variable: 4 KiB – 4 MiB, power-of-two</td></tr>
+      <tr><td>Allocation strategy</td><td>Free-list vector of same-size chunks</td><td>Buddy allocator over contiguous slab</td></tr>
+      <tr><td>MR registration</td><td>One <code>ibv_reg_mr()</code> per Cluster::fill()</td><td>One <code>ibv_reg_mr()</code> per slab at init</td></tr>
+      <tr><td>Backing memory</td><td><code>mmap(MAP_HUGETLB)</code> or <code>malloc</code></td><td><code>mmap(MAP_HUGETLB | MAP_LOCKED)</code> preferred</td></tr>
+      <tr><td>bufferlist integration</td><td>Manual: caller fills <code>bufferlist</code> from Chunks</td><td>Automatic: returns <code>buffer::ptr</code> directly</td></tr>
+      <tr><td>Use case</td><td>Messenger protocol headers &amp; small payloads</td><td>Object data payloads for RDMA read/write</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="section-6-3">6.3 Architecture Overview</h3>
+  <p>
+    The pool is a single large slab of pinned memory divided into one or more <em>arenas</em>. Each arena is a power-of-two sized region (defaulting to 256 MiB) registered as a single <code>ibv_mr</code>. Within each arena, a buddy allocator manages sub-allocation at power-of-two granularity from the minimum block size (4 KiB) up to the arena size.
+  </p>
+  <pre><code>  RdmaBufferPool
+  ├── Arena[0]  (256 MiB, one ibv_mr, one BuddyAllocator)
+  │   ├── allocated block  4 MiB  → raw_rdma_local → buffer::ptr → bufferlist
+  │   ├── allocated block 64 KiB  → raw_rdma_local → buffer::ptr → bufferlist
+  │   └── free blocks ...
+  ├── Arena[1]  (256 MiB, one ibv_mr, one BuddyAllocator)
+  └── ...
+
+  Each raw_rdma_local holds:
+    char*       data      ← pointer into arena slab (the base class raw::data field)
+    size_t      length    ← actual requested length (≤ buddy-allocated block)
+    ibv_mr*     mr        ← the arena's registered MR
+    uint32_t    lkey      ← mr->lkey  (for local RDMA SGE)
+    RdmaBufferPool* pool  ← back-pointer for deallocation</code></pre>
+
+  <h3 id="section-6-4">6.4 Buddy Allocator Design</h3>
+  <p>
+    A classic binary buddy allocator is used. The arena of size <code>A</code> bytes is conceptually a complete binary tree of depth <code>log2(A / min_block)</code>. Each node represents a block; leaf nodes are at the minimum block size (4 KiB). A node is in one of three states: <em>free</em>, <em>split</em>, or <em>allocated</em>. The tree state is stored compactly as two bitfields — one for "split" and one for "allocated" — avoiding per-node heap objects.
+  </p>
+  <div class="design-box">
+    <h4>Allocation — <code>alloc(size_t requested)</code></h4>
+    <ol>
+      <li>Round <code>requested</code> up to the next power of two, clamped to [<code>min_block</code>, <code>arena_size</code>].</li>
+      <li>Walk the tree from the root looking for a free node at the target level. If none found, return <code>nullptr</code>.</li>
+      <li>If the found free node is larger than needed, split it recursively until the correct level is reached, marking sibling halves as free.</li>
+      <li>Mark the node as allocated; return the corresponding base pointer.</li>
+    </ol>
+    <h4>Deallocation — <code>free(void* ptr, size_t block_size)</code></h4>
+    <ol>
+      <li>Compute the node index from <code>(ptr - slab_base) / block_size</code>.</li>
+      <li>Mark the node free.</li>
+      <li>Iteratively merge with buddy: while the buddy node is also free, merge and move to the parent.</li>
+    </ol>
+  </div>
+  <pre><code>namespace ceph::buffer {
+
+// Compact binary buddy allocator over a single contiguous slab.
+// All sizes must be powers of two.
+class BuddyAllocator {
+public:
+  // slab_base: start of the pre-allocated region
+  // arena_size: total size in bytes (must be power of two)
+  // min_block: smallest allocatable unit in bytes (default 4096)
+  BuddyAllocator(char* slab_base, size_t arena_size,
+                 size_t min_block = 4096);
+
+  // Returns pointer into slab, or nullptr if OOM.
+  // Allocated span is always contiguous and at least `size` bytes.
+  char* alloc(size_t size);
+
+  // ptr must be a pointer previously returned by alloc().
+  // size must be the original requested size.
+  void  free(char* ptr, size_t size);
+
+  size_t free_bytes() const noexcept;  // approximate, for metrics
+
+private:
+  char*  _base;
+  size_t _arena_size;
+  size_t _min_block;
+  int    _max_level;        // log2(arena_size / min_block)
+
+  // Bitfield trees: 2 * (arena_size / min_block) bits each
+  std::vector&lt;uint8_t&gt; _split_tree;     // 1 = node is split
+  std::vector&lt;uint8_t&gt; _alloc_tree;     // 1 = node is allocated
+
+  int  level_for_size(size_t sz) const noexcept;
+  int  node_index(int level, int slot) const noexcept;
+  bool is_split(int node) const noexcept;
+  bool is_alloc(int node) const noexcept;
+  void set_split(int node, bool v) noexcept;
+  void set_alloc(int node, bool v) noexcept;
+};
+
+} // namespace ceph::buffer</code></pre>
+
+  <h3 id="section-6-5">6.5 Detailed Class Interfaces</h3>
+
+  <h4>Arena</h4>
+  <pre><code>namespace ceph::buffer {
+
+struct RdmaArena {
+  char*          slab   = nullptr;   // mmap'd / malloc'd backing memory
+  size_t         size   = 0;         // arena_size bytes
+  ibv_mr*        mr     = nullptr;   // single MR for entire arena
+  BuddyAllocator buddy;              // sub-allocator
+  ceph::mutex    lock = ceph::make_mutex("rdma_arena_lock");
+
+  // Initialise: allocate slab, register MR.
+  // pd: Protection Domain from Infiniband::ProtectionDomain
+  int init(ibv_pd* pd, size_t arena_size, size_t min_block,
+           bool use_hugepages);
+
+  // Tear down: deregister MR, unmap/free slab.
+  void destroy() noexcept;
+};
+
+} // namespace ceph::buffer</code></pre>
+
+  <h4>RdmaBufferPool</h4>
+  <pre><code>namespace ceph::buffer {
+
+class RdmaBufferPool {
+public:
+  // Construct and initialise the pool.
+  // pd:             Protection Domain (owned by caller / Infiniband instance)
+  // total_bytes:    total pinned memory to allocate (e.g. 1 GiB)
+  // arena_size:     size of each arena slab (e.g. 256 MiB, must be power-of-two)
+  // min_block:      minimum allocation unit (default: 4096 = 4 KiB)
+  // use_hugepages:  use MAP_HUGETLB | MAP_LOCKED for slabs
+  int init(ibv_pd* pd,
+           size_t  total_bytes,
+           size_t  arena_size   = 256UL * 1024 * 1024,
+           size_t  min_block    = 4096,
+           bool    use_hugepages = true);
+
+  // Tear down: blocks until all outstanding allocations are returned,
+  // then deregisters all MRs and frees all slabs.
+  void shutdown();
+
+  // Allocate a buffer of `size` bytes from the pool.
+  // Returns a buffer::ptr whose backing raw is raw_rdma_local.
+  // Throws std::bad_alloc if no arena can satisfy the request.
+  buffer::ptr alloc(size_t size);
+
+  // Return a buffer previously obtained via alloc().
+  // Called automatically by raw_rdma_local destructor.
+  void free(char* ptr, size_t block_size, RdmaArena* arena) noexcept;
+
+  // Convenience: build a bufferlist backed entirely by a single pool allocation.
+  bufferlist alloc_bufferlist(size_t size);
+
+  uint32_t lkey_for(const char* ptr) const noexcept;
+
+private:
+  std::vector&lt;std::unique_ptr&lt;RdmaArena&gt;&gt; _arenas;
+  // total_bytes / arena_size arenas; each with its own lock
+};
+
+} // namespace ceph::buffer</code></pre>
+
+  <h4><code>raw_rdma_local</code> — the new <code>buffer::raw</code> subclass</h4>
+  <pre><code>namespace ceph::buffer {
+
+// A buffer::raw backed by pinned, NIC-registered memory from RdmaBufferPool.
+// Deallocation returns the block to the originating arena's buddy allocator.
+class raw_rdma_local : public raw {
+public:
+  raw_rdma_local(char*           data,      // pointer into arena slab
+                 size_t          len,       // requested length
+                 size_t          block_sz,  // buddy-allocated block size (>= len)
+                 ibv_mr*         mr,        // arena MR
+                 RdmaArena*      arena,     // owning arena (for free())
+                 RdmaBufferPool* pool)      // owning pool
+    : raw(data, static_cast&lt;unsigned&gt;(len)),
+      _block_sz(block_sz), _mr(mr),
+      _arena(arena), _pool(pool) {}
+
+  ~raw_rdma_local() override {
+    _pool-&gt;free(data, _block_sz, _arena);
+  }
+
+  // Not a remote buffer — CPU can read/write normally.
+  bool is_remote() const noexcept override { return false; }
+
+  // Accessors for building RDMA work requests
+  uint32_t lkey() const noexcept { return _mr-&gt;lkey; }
+  ibv_mr*  mr()   const noexcept { return _mr; }
+
+private:
+  size_t          _block_sz;  // actual buddy-allocated size
+  ibv_mr*         _mr;
+  RdmaArena*      _arena;
+  RdmaBufferPool* _pool;
+};
+
+} // namespace ceph::buffer</code></pre>
+
+  <h3 id="section-6-6">6.6 Integration with bufferlist</h3>
+  <p>
+    Callers obtain pool-backed buffers through the pool's factory method and use them as ordinary <code>buffer::ptr</code> / <code>bufferlist</code> objects. The <code>lkey</code> needed to post an RDMA Work Request is retrieved from the underlying <code>raw_rdma_local</code>:
+  </p>
+  <pre><code>// At OSD / messenger initialisation:
+auto pool = std::make_shared&lt;ceph::buffer::RdmaBufferPool&gt;();
+pool-&gt;init(infiniband.get_pd()-&gt;pd,
+           cct-&gt;_conf-&gt;osd_rdma_pool_size,       // e.g. 1 GiB
+           cct-&gt;_conf-&gt;osd_rdma_arena_size,       // e.g. 256 MiB
+           4096,
+           cct-&gt;_conf-&gt;ms_async_rdma_enable_hugepage);
+
+// Per I/O operation: allocate a local bufferlist for payload data
+bufferlist payload = pool-&gt;alloc_bufferlist(op-&gt;length);
+
+// Post RDMA Read: NIC writes directly into `payload` with no copy
+ibv_sge sge;
+sge.addr   = reinterpret_cast&lt;uint64_t&gt;(payload.c_str());
+sge.length = payload.length();
+sge.lkey   = ceph::buffer::rdma_lkey(payload);  // helper, see below
+post_rdma_read(remote_raddr, remote_rkey, sge, ...);
+
+// When bufferlist is released (ref-count drops to zero),
+// raw_rdma_local::~raw_rdma_local() returns the block to the pool.
+</code></pre>
+
+  <div class="callout">
+    <strong>Helper: <code>rdma_lkey()</code></strong><br/>
+    A free function <code>uint32_t ceph::buffer::rdma_lkey(const bufferlist&amp; bl)</code> iterates the bufferlist's <code>ptr</code> list, downcasts each <code>raw*</code> to <code>raw_rdma_local*</code> (returning 0 for non-RDMA buffers), and returns the <code>lkey</code>. Because pool-backed bufferlists contain exactly one ptr, this is O(1) in the common case.
+  </div>
+
+  <div class="callout warn">
+    <strong>Single-SGE Constraint:</strong> The pool only guarantees a single contiguous allocation per <code>alloc()</code> call. Callers must not append additional non-pool ptrs to a pool-backed bufferlist before posting it as an RDMA target — doing so would require multiple SGEs. The RDMA work-request posting code should assert <code>bl.get_num_buffers() == 1</code> and <code>bl.buffers().front().raw_is_rdma_local()</code> before submitting.
+  </div>
+
+  <h3 id="section-6-7">6.7 Lifecycle &amp; Thread Safety</h3>
+  <ul>
+    <li><strong>Init:</strong> <code>RdmaBufferPool::init()</code> is called once per OSD worker or per RDMA connection endpoint during service startup, after the <code>ProtectionDomain</code> and <code>Device</code> are ready. The cost is <code>O(num_arenas)</code> <code>ibv_reg_mr()</code> calls.</li>
+    <li><strong>Per-arena locking:</strong> Each <code>RdmaArena</code> carries its own <code>ceph::mutex</code>, so concurrent allocations to different arenas do not contend. The allocator first probes arenas in round-robin order, then falls back to a full scan.</li>
+    <li><strong>Shutdown:</strong> <code>RdmaBufferPool::shutdown()</code> spins until all outstanding <code>buffer::ptr</code> references are released (i.e., their <code>raw_rdma_local</code> destructors have fired), then calls <code>ibv_dereg_mr()</code> and unmaps each slab. This mirrors the existing <code>Infiniband::MemoryManager::~MemoryManager()</code> pattern.</li>
+    <li><strong>Crimson compatibility:</strong> In the Crimson / Seastar path, allocations happen on a shard's reactor thread and are returned on the same thread via seastar continuation, so no cross-reactor locking is required if the pool is shard-local. The design supports a shard-local pool instance per <code>crimson::net::RDMAStack</code>.</li>
+  </ul>
+
+  <h3 id="section-6-8">6.8 Configuration Parameters</h3>
+  <table>
+    <thead>
+      <tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>osd_rdma_pool_size</code></td><td>size_t</td><td>1 GiB</td><td>Total pinned memory reserved across all arenas.</td></tr>
+      <tr><td><code>osd_rdma_arena_size</code></td><td>size_t</td><td>256 MiB</td><td>Size of each individual arena slab and MR registration. Must be a power of two.</td></tr>
+      <tr><td><code>osd_rdma_min_block_size</code></td><td>size_t</td><td>4 KiB</td><td>Minimum allocatable block size (buddy allocator leaf). Must be a power of two and ≥ page size.</td></tr>
+      <tr><td><code>osd_rdma_max_block_size</code></td><td>size_t</td><td>4 MiB</td><td>Maximum single allocation. Requests above this size are rejected with <code>-EINVAL</code>.</td></tr>
+      <tr><td><code>ms_async_rdma_enable_hugepage</code></td><td>bool</td><td>false</td><td>Existing parameter: if true, slabs are backed by 2 MiB huge pages via <code>mmap(MAP_HUGETLB)</code> — reduces TLB pressure at scale.</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="section-6-9">6.9 Test &amp; Validation Strategy</h3>
+  <ul>
+    <li><strong>BuddyAllocator unit tests:</strong> Allocate and free at every power-of-two size between <code>min_block</code> and <code>arena_size</code>; verify returned pointers are correctly aligned and non-overlapping. Verify that coalescing restores full arena to a single free block after all frees.</li>
+    <li><strong>Pool integration tests:</strong> Use a mock <code>ibv_pd</code> (or a loopback verbs device) to exercise <code>RdmaBufferPool::init()</code>, <code>alloc()</code>, and implicit <code>free()</code> via <code>raw_rdma_local</code> destructor. Confirm <code>lkey()</code> round-trips correctly.</li>
+    <li><strong>bufferlist API surface:</strong> Confirm that a pool-backed <code>bufferlist</code> passes all the Category A (metadata / slicing) operations from Section 2. Confirm that <code>c_str()</code> returns a valid CPU-accessible pointer (pool memory is locally writable).</li>
+    <li><strong>Fragmentation &amp; OOM behaviour:</strong> Fill an arena to capacity; verify that further allocations fall through to the next arena and ultimately return <code>nullptr</code> / throw <code>std::bad_alloc</code> gracefully without crashing.</li>
+    <li><strong>Concurrency stress test:</strong> Launch N threads each performing random alloc/free cycles; check for races using thread sanitiser (TSAN).</li>
+    <li><strong>Shutdown safety:</strong> Hold an outstanding <code>buffer::ptr</code> across a simulated shutdown; verify that <code>shutdown()</code> waits correctly and <code>ibv_dereg_mr()</code> is not called while the MR is still in use.</li>
+    <li><strong>Microbenchmark:</strong> Compare allocation latency of the buddy pool against <code>::malloc()</code> and <code>posix_memalign()</code> + <code>mlock()</code> per-call to demonstrate the benefit of pre-registration.</li>
+  </ul>
+
+  <footer>
+    Made with IBM Bob
+  </footer>
+
+</div>
+</body>
+</html>

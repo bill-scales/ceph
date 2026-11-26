@@ -1,0 +1,782 @@
+
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>RDMA-Aware Read Path: Design Analysis</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    color: #1f2328;
+    background: #ffffff;
+    padding: 32px 16px 48px;
+  }
+  .page { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
+  h2 { font-size: 16px; font-weight: 700; margin: 30px 0 8px; border-bottom: 1px solid #e5e7eb; padding-bottom: 4px; }
+  h3 { font-size: 14px; font-weight: 700; margin: 18px 0 6px; color: #3b82d4; }
+  h4 { font-size: 13px; font-weight: 700; margin: 14px 0 4px; color: #57606a; }
+  p  { margin-bottom: 10px; }
+  ul, ol { padding-left: 22px; margin-bottom: 10px; }
+  li { margin-bottom: 4px; }
+  code {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: 12.5px;
+    background: #f7f8fa;
+    border: 1px solid #e5e7eb;
+    border-radius: 3px;
+    padding: 1px 5px;
+  }
+  pre {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: 12px;
+    background: #f7f8fa;
+    border: 1px solid #e5e7eb;
+    border-radius: 4px;
+    padding: 14px 16px;
+    overflow-x: auto;
+    margin-bottom: 12px;
+    line-height: 1.55;
+  }
+  .subtitle { color: #57606a; font-size: 13px; margin-bottom: 24px; }
+  .callout {
+    border-left: 3px solid #3b82d4;
+    background: #eff6ff;
+    border-radius: 0 4px 4px 0;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+  }
+  .callout.warn    { border-left-color: #e67e22; background: #fff7ed; }
+  .callout.good    { border-left-color: #27ae60; background: #f0fdf4; }
+  .callout.caution { border-left-color: #9b59b6; background: #faf5ff; }
+  .callout.key     { border-left-color: #ef4444; background: #fef2f2; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 14px; font-size: 13px; }
+  th { background: #f7f8fa; text-align: left; padding: 7px 10px; border: 1px solid #e5e7eb; font-weight: 600; }
+  td { padding: 6px 10px; border: 1px solid #e5e7eb; vertical-align: top; }
+  tr:nth-child(even) td { background: #fafbfc; }
+  .tag {
+    display: inline-block;
+    font-size: 11px; font-weight: 600;
+    padding: 1px 7px; border-radius: 10px; margin-right: 4px;
+  }
+  .tag-blue   { background: #dbeafe; color: #1e40af; }
+  .tag-green  { background: #d1fae5; color: #065f46; }
+  .tag-amber  { background: #fef3c7; color: #92400e; }
+  .tag-red    { background: #fee2e2; color: #991b1b; }
+  .tag-purple { background: #ede9fe; color: #5b21b6; }
+  .design-box {
+    border: 1px solid #e5e7eb;
+    border-radius: 6px;
+    padding: 14px 16px;
+    margin-bottom: 18px;
+  }
+  .design-b { border-color: #a7f3d0; background: #f0fdf4; }
+  hr.divider { border: none; border-top: 2px solid #e5e7eb; margin: 32px 0; }
+  .step {
+    display: flex; gap: 12px; align-items: flex-start;
+    margin-bottom: 8px;
+  }
+  .step-num {
+    flex-shrink: 0;
+    width: 22px; height: 22px;
+    background: #3b82d4; color: #fff;
+    border-radius: 50%;
+    font-size: 12px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center;
+    margin-top: 2px;
+  }
+  footer {
+    margin-top: 48px; padding-top: 14px;
+    border-top: 1px solid #e5e7eb;
+    text-align: center; font-size: 12px; color: #57606a;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+<h1>RDMA-Aware Read Path: Design Analysis</h1>
+<p class="subtitle">
+  Two designs for directing BlueStore shard-reads into RDMA-registered memory.
+  Design A (factory on bufferlist) is an earlier proposal covered at a high level.
+  Design B is the refined zero-copy approach: single pre-allocated buffer, multiple
+  AIO reads into sub-ranges of that buffer, single RDMA write on completion, all
+  completions polled from the same KernelDevice AIO thread.
+</p>
+
+
+<h2>1 · Current Multi-Blob Read Path (Baseline)</h2>
+
+<p>Understanding the exact data flow in the current code is essential before redesigning.</p>
+
+<h3>1.1 BlueStore's blob map and read request structures</h3>
+<p>
+  A logical object read may span multiple <em>blobs</em>, and a blob's physical extents
+  may be discontiguous on disk. BlueStore models this with two private structures:
+</p>
+<pre>
+// A sub-range of a blob to read, covering one or more logical regions.
+// r_off/r_len are chunk-aligned physical offsets within the blob.
+// regs[] maps back to the logical read regions inside r_off..r_off+r_len.
+struct read_req_t {
+  uint64_t r_off, r_len;
+  ceph::buffer::list bl;       // ← each read_req_t owns its OWN buffer
+  std::list&lt;region_t&gt; regs;
+};
+
+typedef std::list&lt;read_req_t&gt; regions2read_t;
+typedef std::map&lt;BlobRef, regions2read_t&gt; blobs2read_t;
+// blobs2read: one entry per blob that has uncached data for this read</pre>
+
+<h3>1.2 <code>_prepare_read_ioc</code> — one AIO per read_req_t</h3>
+<pre>
+// For each blob → for each read_req_t in that blob:
+//   Blob::map(r_off, r_len, lambda) iterates physical extents,
+//   calling aio_read(phys_offset, extent_len, &amp;req.bl, ioc) for each.
+//
+// KernelDevice::aio_read() for each call:
+//   1. push_back a new aio_t onto ioc-&gt;pending_aios
+//   2. create_custom_aligned(len, ioc)  →  allocates ONE buffer per AIO
+//   3. aio_t.bl.push_back(that buffer ptr)
+//   4. prepare_iov(&amp;aio.iov)            →  single iovec pointing at the buffer
+//   5. preadv(phys_offset, len)         →  io_prep_preadv into the buffer
+//   6. pbl-&gt;append(aio.bl)             →  req.bl now references the same raw
+//
+// Result: N blobs × M extents/blob = potentially many small independent buffers</pre>
+
+<h3>1.3 After <code>ioc.aio_wait()</code> — assembly in <code>_generate_read_result_bl</code></h3>
+<pre>
+// For each non-compressed blob's read_req_t:
+//   _verify_csum(req.bl)                         ← checksum over req.bl
+//   for each region r in req.regs:
+//     ready_regions[r.logical_offset]
+//       .substr_of(req.bl, r.front, r.length)    ← zero-copy ref into req.bl
+//
+// Final assembly: iterate ready_regions in logical order,
+//   bl.claim_append(ready_regions[pos])           ← chain ptrs into output bl
+//
+// Key insight: the final bufferlist is a chain of ptr_nodes pointing into
+// the individual per-AIO buffers allocated by create_custom_aligned.
+// The TOTAL data touches N separate allocations.</pre>
+
+<div class="callout warn">
+  <strong>Why per-AIO allocation is bad for RDMA:</strong> an RDMA WRITE scatter-gather
+  list has a limited number of SGE entries (typically 16–30). More critically, each buffer
+  was separately allocated (separate <code>ibv_reg_mr</code> or a separate slot in the
+  pool), so the RDMA engine must post one WR per contiguous registered region —
+  defeating single-operation semantics and increasing CQE overhead.
+</div>
+
+
+<h2>2 · Design A — Raw Factory on <code>bufferlist</code> (Summary)</h2>
+<p>
+  Attaches a <code>raw_factory_t</code> callback to <code>bufferlist</code>; BlueStore
+  threads it through <code>IOContext</code> to <code>create_custom_aligned()</code>,
+  which tries the factory before its own allocator. Each AIO still gets its own buffer —
+  from the RDMA pool. Post-read, ECCommon iterates the bufferlist, detects
+  <code>rdma_raw_marker_t</code> tags, assembles SGEs, and posts the RDMA WRITE itself.
+  Fallback is transparent. Works for all read types including degraded/compressed.
+  Detailed in the earlier revision of this document.
+</p>
+
+
+<h2>3 · Design B Refined — Single Buffer, Offset-Directed AIOs, Inline RDMA Write</h2>
+
+<div class="design-box design-b">
+  <h3>Core idea</h3>
+  <p>
+    BlueStore pre-allocates a <em>single</em> RDMA-registered buffer sized to hold the
+    entire logical read result. It maps each <code>read_req_t</code> to a sub-range
+    of that buffer and issues AIOs that write directly into the correct offsets.
+    Once all AIOs are done the KernelDevice AIO thread posts a single
+    <code>IBV_WR_RDMA_WRITE</code> covering the whole buffer. The same thread then
+    polls the RDMA CQ alongside its normal <code>io_getevents</code> loop, and calls
+    the completion only after both the I/O and the RDMA write have finished.
+    No data ever moves through a CPU copy.
+  </p>
+</div>
+
+<h3>3.1 New type: <code>RdmaReadBuffer</code></h3>
+<p>
+  The single pre-allocated buffer is represented by a new type that lives in
+  <code>IOContext</code>. It owns the <code>buffer::raw*</code>, tracks the total size
+  and the per-region layout map, and holds the RDMA write token.
+</p>
+<pre>
+// Carried by IOContext when a RDMA-mode read is requested.
+// Created by BlueStore::_do_read_rdma() before calling _prepare_read_ioc().
+struct RdmaReadBuffer {
+  // The single backing allocation — from RdmaBufferPool.
+  // This raw is RDMA-registered (ibv_reg_mr done at pool init time).
+  ceph::unique_leakable_ptr&lt;ceph::buffer::raw&gt; raw;
+
+  // Total logical length of the read result placed in this buffer.
+  uint32_t total_len = 0;
+
+  // Maps logical_offset → byte offset within raw-&gt;get_data().
+  // Populated by BlueStore during _prepare_read_ioc_rdma().
+  // Used by KernelDevice to build the iovec for each AIO.
+  // Used post-completion to verify/checksum and build the RDMA SGE.
+  struct Segment {
+    uint32_t buf_offset;  // byte offset into raw-&gt;get_data()
+    uint32_t length;
+  };
+  std::map&lt;uint64_t /*logical_offset*/, Segment&gt; segments;
+
+  // The RDMA write token supplied by the caller (ECCommon / ECBackend).
+  RdmaWriteToken token;
+
+  char* data_at(uint32_t buf_offset) const {
+    return raw-&gt;get_data() + buf_offset;
+  }
+};</pre>
+
+<h3>3.2 Changes to <code>IOContext</code></h3>
+<pre>
+struct IOContext {
+  // ... existing members unchanged ...
+
+  // When set, this read uses RDMA mode:
+  //   - KernelDevice AIOs write into rdma_buf-&gt;raw at specified offsets
+  //   - On last AIO completion the AIO thread posts the RDMA WRITE
+  //   - The AIO thread then polls for the RDMA CQE before signalling done
+  std::unique_ptr&lt;RdmaReadBuffer&gt; rdma_buf;
+
+  bool is_rdma_read() const { return rdma_buf != nullptr; }
+};</pre>
+
+<h3>3.3 Changes to <code>KernelDevice::aio_read()</code></h3>
+<p>
+  When <code>ioc-&gt;rdma_buf</code> is set, <code>aio_read</code> does not call
+  <code>create_custom_aligned()</code> at all. Instead it uses the sub-range of the
+  shared buffer that BlueStore pre-computed:
+</p>
+<pre>
+int KernelDevice::aio_read(uint64_t off, uint64_t len,
+                           bufferlist *pbl, IOContext *ioc)
+{
+#ifdef HAVE_LIBAIO
+  if (aio &amp;&amp; dio) {
+    ceph_assert(is_valid_io(off, len));
+    _aio_log_start(ioc, off, len);
+    ioc-&gt;pending_aios.push_back(aio_t(ioc, fd_directs[WRITE_LIFE_NOT_SET]));
+    ++ioc-&gt;num_pending;
+    aio_t&amp; aio = ioc-&gt;pending_aios.back();
+
+    if (ioc-&gt;is_rdma_read()) {
+      // ── NEW PATH ──────────────────────────────────────────────────────
+      // The caller (BlueStore) has already reserved [buf_offset, buf_offset+len)
+      // inside rdma_buf-&gt;raw and stored it in rdma_buf-&gt;segments keyed by
+      // the logical offset.  We receive the pre-computed destination pointer
+      // via pbl, which in RDMA mode carries a single static ptr (no alloc).
+      // We build a single iovec pointing directly into the shared raw buffer.
+      ceph_assert(pbl-&gt;length() == len);  // pre-filled by BlueStore
+      pbl-&gt;prepare_iov(&amp;aio.iov);         // iov[0] → shared buffer sub-range
+      // aio.bl is intentionally NOT populated: the data lives in rdma_buf-&gt;raw
+    } else {
+      // ── EXISTING PATH (unchanged) ─────────────────────────────────────
+      aio.bl.push_back(
+        ceph::buffer::ptr_node::create(create_custom_aligned(len, ioc)));
+      aio.bl.prepare_iov(&amp;aio.iov);
+      pbl-&gt;append(aio.bl);
+    }
+
+    aio.preadv(off, len);
+    dout(30) &lt;&lt; aio &lt;&lt; dendl;
+  } else
+#endif
+  { r = read(off, len, pbl, ioc, false); }
+  return r;
+}</pre>
+
+<h3>3.4 New BlueStore helper: <code>_prepare_read_ioc_rdma()</code></h3>
+<p>
+  This replaces <code>_prepare_read_ioc()</code> for the RDMA path. It performs the
+  layout pass (computing each segment's position in the shared buffer) before issuing
+  any AIOs. It rejects compressed blobs, which cannot use this path.
+</p>
+<pre>
+// Returns -ENOTSUP if any blob is compressed (caller must fall back to Design A).
+int BlueStore::_prepare_read_ioc_rdma(
+    blobs2read_t&amp; blobs2read,
+    IOContext* ioc)
+{
+  auto&amp; rbuf = *ioc-&gt;rdma_buf;
+  uint32_t cursor = 0;  // running byte offset into rbuf.raw
+
+  for (auto&amp; [bptr, r2r] : blobs2read) {
+    if (bptr-&gt;get_blob().is_compressed())
+      return -ENOTSUP;   // fall back to normal path
+
+    for (auto&amp; req : r2r) {
+      // ── Layout: reserve [cursor, cursor+req.r_len) in the shared buffer ──
+      // Record the mapping for each logical region.
+      uint32_t req_buf_off = cursor;
+      for (auto&amp; reg : req.regs) {
+        uint32_t seg_off = req_buf_off + reg.front;
+        rbuf.segments[reg.logical_offset] = { seg_off, (uint32_t)reg.length };
+      }
+
+      // ── Build a static bufferptr pointing into the pre-allocated raw ──
+      // "static" means the raw is not owned by this ptr; rbuf owns it.
+      ceph::buffer::ptr dest_ptr =
+        ceph::buffer::create_static(req.r_len, rbuf.data_at(req_buf_off));
+
+      // Place dest_ptr into req.bl so aio_read receives a non-empty pbl
+      // that already points at the right place in the shared buffer.
+      req.bl.push_back(std::move(dest_ptr));
+
+      // ── Issue AIOs for each physical extent of this req ──
+      auto r = bptr-&gt;get_blob().map(
+        req.r_off, req.r_len,
+        [&amp;](uint64_t phys_off, uint64_t phys_len) {
+          return bdev-&gt;aio_read(phys_off, phys_len, &amp;req.bl, ioc);
+        });
+      if (r &lt; 0) return r;
+
+      cursor += req.r_len;
+    }
+  }
+
+  rbuf.total_len = cursor;
+  ceph_assert(cursor &lt;= rbuf.raw-&gt;get_len());
+  return 0;
+}</pre>
+
+<div class="callout">
+  <strong>How the iovec is built:</strong> <code>req.bl</code> contains a single
+  <code>buffer::ptr</code> backed by the shared <code>raw</code>. When
+  <code>aio_read</code> calls <code>pbl-&gt;prepare_iov(&amp;aio.iov)</code> it produces
+  a single <code>iovec</code> whose <code>iov_base</code> is
+  <code>rbuf.data_at(req_buf_off)</code> and <code>iov_len</code> is
+  <code>req.r_len</code>. The kernel DMA engine writes directly into that location.
+  For fragmented blobs whose physical extents are discontiguous, the
+  <code>Blob::map()</code> lambda issues multiple AIOs with consecutive
+  <code>iov_base</code> pointers that together fill the same contiguous sub-range.
+</div>
+
+<h3>3.5 Changes to <code>KernelDevice::_aio_thread()</code> — inline RDMA write and CQ polling</h3>
+<p>
+  The AIO thread currently calls <code>io_getevents()</code> (blocking with a timeout)
+  in a tight loop. When all AIOs for an <code>IOContext</code> complete it either calls
+  the <code>aio_callback</code> or wakes <code>ioc-&gt;try_aio_wake()</code>.
+</p>
+<p>
+  The new design inserts a third path: post the RDMA WRITE immediately, then add the
+  IOContext to a pending-RDMA list. The loop then interleaves CQ polling between
+  <code>io_getevents</code> calls, using a short (<em>non-blocking</em>) poll so it
+  never stalls waiting for RDMA completions.
+</p>
+<pre>
+void KernelDevice::_aio_thread()
+{
+  // ── NEW: list of IOContexts whose AIO is done but RDMA write is pending ──
+  std::list&lt;IOContext*&gt; pending_rdma;
+
+  while (!aio_stop) {
+    // ── 1. Reap AIO completions ──────────────────────────────────────────
+    int max = cct-&gt;_conf-&gt;bdev_aio_reap_max;
+    aio_t *aio[max];
+    int r = io_queue-&gt;get_next_completed(
+      pending_rdma.empty()
+        ? cct-&gt;_conf-&gt;bdev_aio_poll_ms   // normal blocking timeout
+        : 0,                               // non-blocking: don't stall RDMA poll
+      aio, max);
+
+    for (int i = 0; i &lt; r; ++i) {
+      IOContext *ioc = static_cast&lt;IOContext*&gt;(aio[i]-&gt;priv);
+      // ... existing error handling / logging unchanged ...
+
+      if (--ioc-&gt;num_running == 0) {
+        if (ioc-&gt;is_rdma_read()) {
+          // ── NEW: all AIOs done; post the RDMA WRITE ──────────────────
+          int rc = _post_rdma_write(ioc);
+          if (rc == 0) {
+            pending_rdma.push_back(ioc);   // await CQE
+          } else {
+            ioc-&gt;set_return_value(rc);
+            _complete_ioc(ioc);            // signal error immediately
+          }
+        } else {
+          // existing path
+          _complete_ioc(ioc);
+        }
+      }
+    }
+
+    // ── 2. Poll RDMA CQ (non-blocking) ─────────────────────────────────
+    if (!pending_rdma.empty()) {
+      _poll_rdma_completions(pending_rdma);
+    }
+  }
+}
+
+// Post a single RDMA_WRITE covering the entire shared buffer.
+int KernelDevice::_post_rdma_write(IOContext* ioc)
+{
+  auto&amp; rbuf = *ioc-&gt;rdma_buf;
+  const auto&amp; tok = rbuf.token;
+
+  ibv_sge sge{};
+  sge.addr   = reinterpret_cast&lt;uint64_t&gt;(rbuf.raw-&gt;get_data());
+  sge.length = rbuf.total_len;
+  sge.lkey   = RdmaBufferPool::lkey_of_raw(rbuf.raw.get());
+
+  ibv_send_wr wr{};
+  wr.wr_id              = reinterpret_cast&lt;uint64_t&gt;(ioc);  // identify on CQE
+  wr.opcode             = IBV_WR_RDMA_WRITE;
+  wr.send_flags         = IBV_SEND_SIGNALED;
+  wr.sg_list            = &amp;sge;
+  wr.num_sge            = 1;
+  wr.wr.rdma.remote_addr = tok.remote_addr;
+  wr.wr.rdma.rkey        = tok.rkey;
+
+  ibv_send_wr *bad;
+  if (ibv_post_send(tok.qp, &amp;wr, &amp;bad) != 0) {
+    derr &lt;&lt; __func__ &lt;&lt; " ibv_post_send failed: " &lt;&lt; cpp_strerror(errno) &lt;&lt; dendl;
+    return -errno;
+  }
+  return 0;
+}
+
+// Poll the dedicated RDMA CQ for write completions.
+// Removes completed IOContexts from pending_rdma and signals callers.
+void KernelDevice::_poll_rdma_completions(std::list&lt;IOContext*&gt;&amp; pending_rdma)
+{
+  constexpr int MAX_WC = 16;
+  ibv_wc wc[MAX_WC];
+
+  int n = ibv_poll_cq(rdma_write_cq_, MAX_WC, wc);
+  for (int i = 0; i &lt; n; ++i) {
+    IOContext* ioc = reinterpret_cast&lt;IOContext*&gt;(wc[i].wr_id);
+    if (wc[i].status != IBV_WC_SUCCESS) {
+      derr &lt;&lt; __func__ &lt;&lt; " RDMA write CQE error: " &lt;&lt; wc[i].status &lt;&lt; dendl;
+      ioc-&gt;set_return_value(-EIO);
+    }
+    pending_rdma.remove(ioc);
+    _complete_ioc(ioc);      // fires ioc-&gt;try_aio_wake() or aio_callback
+  }
+}
+
+// Extracted helper — completes an IOContext (existing wake/callback logic).
+void KernelDevice::_complete_ioc(IOContext* ioc)
+{
+  if (ioc-&gt;priv) {
+    aio_callback(aio_callback_priv, ioc-&gt;priv);
+  } else {
+    ioc-&gt;try_aio_wake();
+  }
+}</pre>
+
+<div class="callout key">
+  <strong>Why the same thread?</strong> <code>ibv_poll_cq()</code> is a pure user-space
+  call (no syscall; it reads from a memory-mapped doorbell region). It can be called
+  freely between <code>io_getevents</code> invocations with zero additional threads.
+  When there are pending RDMA writes the <code>io_getevents</code> timeout is set to
+  0 so the thread does not block longer than one polling cycle before checking the CQ.
+  When there are no pending RDMA writes the full <code>bdev_aio_poll_ms</code> timeout
+  is used as today, so there is no regression for the non-RDMA case.
+</div>
+
+<h3>3.6 The dedicated RDMA write CQ</h3>
+<p>
+  A dedicated <code>ibv_cq*</code> (<code>rdma_write_cq_</code>) is created for all
+  RDMA WRITE operations posted by this KernelDevice. It is separate from the
+  messaging layer's TX/RX CQs. This avoids entangling the storage I/O completion
+  path with the messaging stack's event loop, and keeps the QP ownership clean.
+</p>
+<pre>
+// Added to KernelDevice:
+ibv_cq*       rdma_write_cq_ = nullptr;   // created in open(), destroyed in close()
+ibv_pd*       rdma_pd_       = nullptr;   // shared protection domain
+
+// Created during KernelDevice::open():
+rdma_write_cq_ = ibv_create_cq(rdma_device-&gt;ctxt,
+                                max_rdma_write_depth,  // config knob
+                                nullptr, nullptr, 0);
+
+// The QP inside RdmaWriteToken must use rdma_write_cq_ as its send CQ,
+// OR KernelDevice can create its own dedicated QP per connection.
+// See §3.9 for the QP ownership discussion.</pre>
+
+<h3>3.7 BlueStore: <code>_do_read_rdma()</code> top-level flow</h3>
+<pre>
+int BlueStore::_do_read_rdma(
+    Collection *c, OnodeRef&amp; o,
+    uint64_t offset, size_t len,
+    RdmaWriteToken token,
+    uint32_t op_flags)
+{
+  // ── 1. Cache lookup (identical to _do_read) ──────────────────────────
+  ready_regions_t ready_regions;
+  blobs2read_t blobs2read;
+  _read_cache(o, offset, len, 0, ready_regions, blobs2read);
+
+  // ── 2. Compute total uncached bytes needed ────────────────────────────
+  size_t uncached_total = 0;
+  for (auto&amp; [bptr, r2r] : blobs2read) {
+    if (bptr-&gt;get_blob().is_compressed()) {
+      // Cannot use RDMA path for compressed data: fall back.
+      return _do_read_then_rdma_copy(c, o, offset, len, token, op_flags);
+    }
+    for (auto&amp; req : r2r) uncached_total += req.r_len;
+  }
+
+  // ── 3. Allocate single RDMA buffer ───────────────────────────────────
+  auto rdma_raw = rdma_pool_-&gt;try_create(uncached_total);
+  if (!rdma_raw) {
+    // Pool exhausted: fall back to Design A (factory) or normal read + copy
+    return _do_read_then_rdma_copy(c, o, offset, len, token, op_flags);
+  }
+
+  // ── 4. Create IOContext with embedded RdmaReadBuffer ──────────────────
+  IOContext ioc(cct, nullptr, !cct-&gt;_conf-&gt;bluestore_fail_eio);
+  ioc.rdma_buf = std::make_unique&lt;RdmaReadBuffer&gt;();
+  ioc.rdma_buf-&gt;raw   = std::move(rdma_raw);
+  ioc.rdma_buf-&gt;token = token;
+
+  // ── 5. Lay out buffer and submit AIOs ─────────────────────────────────
+  int r = _prepare_read_ioc_rdma(blobs2read, &amp;ioc);
+  if (r == -ENOTSUP)
+    return _do_read_then_rdma_copy(c, o, offset, len, token, op_flags);
+  if (r &lt; 0) return r;
+
+  // ── 6. Submit all AIOs; aio_wait() returns AFTER RDMA write CQE ──────
+  if (ioc.has_pending_aios()) {
+    bdev-&gt;aio_submit(&amp;ioc);
+    ioc.aio_wait();         // blocks until _complete_ioc() fires
+    r = ioc.get_return_value();
+    if (r &lt; 0) return r;
+  }
+
+  // ── 7. No bufferlist returned — data is already at the peer ──────────
+  return (int)len;   // bytes "read" (semantics preserved for caller)
+}</pre>
+
+<h3>3.8 ObjectStore API extension</h3>
+<p>
+  The <code>read_dest_t</code> variant from the earlier Design B applies unchanged.
+  The existing <code>read(…, bufferlist&amp;, …)</code> signature delegates to the new
+  virtual; all existing callers are unaffected.
+</p>
+<pre>
+using read_dest_t = std::variant&lt;
+    ceph::buffer::list*,   // existing path
+    RdmaWriteToken         // RDMA path: no bufferlist returned
+&gt;;
+
+// ObjectStore::read() existing overload becomes a wrapper:
+virtual int read(CollectionHandle &amp;c, const ghobject_t&amp; oid,
+                 uint64_t offset, size_t len,
+                 ceph::buffer::list&amp; bl, uint32_t op_flags = 0) {
+  return read(c, oid, offset, len, read_dest_t{&amp;bl}, op_flags);
+}
+virtual int read(CollectionHandle &amp;c, const ghobject_t&amp; oid,
+                 uint64_t offset, size_t len,
+                 read_dest_t dest, uint32_t op_flags = 0) = 0;</pre>
+
+<h3>3.9 QP ownership and the dedicated CQ</h3>
+<p>
+  The <code>RdmaWriteToken</code> carries an <code>ibv_qp*</code>. There are two
+  reasonable ownership models:
+</p>
+<table>
+  <thead><tr><th>Model</th><th>Description</th><th>Trade-off</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><strong>Caller-owned QP</strong></td>
+      <td>ECCommon / the RDMA transport provides its existing per-connection QP.
+          KernelDevice posts on it using the CQ embedded in the token
+          (<code>token.send_cq</code>) and polls that CQ.</td>
+      <td>Minimal new QP management; but the RDMA transport's TX CQ must be
+          safe to poll from the KernelDevice thread.</td>
+    </tr>
+    <tr>
+      <td><strong>KernelDevice-owned QP</strong></td>
+      <td>KernelDevice creates one QP per peer connection used for storage reads,
+          backed by its own <code>rdma_write_cq_</code>. Token carries
+          <code>remote_addr + rkey</code> only.</td>
+      <td>Clean separation; KernelDevice owns all CQ state; requires QP lifecycle
+          management (connect/disconnect on peer changes).</td>
+    </tr>
+  </tbody>
+</table>
+<p>
+  For an initial implementation the <strong>caller-owned QP with a dedicated
+  send CQ pointer in the token</strong> is simpler. The token is extended:
+</p>
+<pre>
+struct RdmaWriteToken {
+  ibv_qp*   qp;              // QP to post the WRITE on
+  ibv_cq*   send_cq;         // CQ to poll for the WRITE completion
+  uint64_t  remote_addr;
+  uint32_t  rkey;
+  uint32_t  expected_len;
+  // No on_complete callback needed: KernelDevice signals via ioc-&gt;aio_wake
+};</pre>
+
+<h3>3.10 Buffer layout with ready_regions (cached data)</h3>
+<p>
+  When some regions are already in the buffer cache (<code>ready_regions</code>),
+  they will not appear in <code>blobs2read</code>. These cached regions must also
+  be placed into the RDMA buffer so the peer receives a contiguous, complete result.
+  BlueStore must copy them from cache into the appropriate offsets of the shared buffer
+  after layout and before the RDMA write is posted.
+</p>
+<pre>
+// In _do_read_rdma(), after _prepare_read_ioc_rdma() but before aio_submit:
+for (auto&amp; [log_off, cached_bl] : ready_regions) {
+  // Find the segment for this logical offset in our layout
+  auto it = ioc.rdma_buf-&gt;segments.find(log_off);
+  ceph_assert(it != ioc.rdma_buf-&gt;segments.end());
+  cached_bl.copy_out(0, it-&gt;second.length,
+                     ioc.rdma_buf-&gt;data_at(it-&gt;second.buf_offset));
+}
+// The cached copy is a CPU memcpy, but only for the cached fraction.
+// The uncached fraction (the common case for RDMA reads) has zero copies.</pre>
+
+<div class="callout good">
+  <strong>Zero-copy guarantee for the common case:</strong> when the object is not in
+  the buffer cache — the typical scenario for large EC shard reads — there are
+  <em>no software copies at all</em>. The storage DMA engine writes disk data directly
+  into the RDMA-registered buffer; <code>ibv_post_send</code> then initiates the HCA
+  DMA to the peer. No CPU touches the data.
+</div>
+
+
+<h2>4 · Design B: Interaction with Checksums and Verification</h2>
+<p>
+  <code>_generate_read_result_bl()</code> currently calls <code>_verify_csum()</code>
+  on each <code>req.bl</code> before returning data to the caller. In the RDMA path
+  the data is already committed to the peer after <code>ioc.aio_wait()</code> returns —
+  too late to reject it. This requires the checksum verification to happen
+  <em>before</em> the RDMA write is posted, inside the AIO thread.
+</p>
+<pre>
+// In KernelDevice::_post_rdma_write() — called when num_running drops to 0:
+// Before posting the WRITE, BlueStore must have verified checksums.
+// Since _prepare_read_ioc_rdma() records the segment layout and the blob
+// metadata, BlueStore can register a pre-write callback on the IOContext:
+
+struct IOContext {
+  // Called by the AIO thread just before ibv_post_send.
+  // Returns 0 to proceed, negative to abort (caller gets error, no RDMA).
+  std::function&lt;int(IOContext*)&gt; rdma_pre_write_hook;
+};
+
+// BlueStore sets it during _do_read_rdma():
+ioc.rdma_pre_write_hook = [this, &amp;o, &amp;blobs2read](IOContext* ioc) -&gt; int {
+  return _verify_csum_rdma(o, blobs2read, *ioc-&gt;rdma_buf);
+};</pre>
+<p>
+  The hook runs in the AIO thread (not the BlueStore caller thread). It must be
+  thread-safe and must not block. For most workloads checksum verification is a
+  fast CRC32c pass over the buffer data — acceptable in the AIO thread.
+</p>
+
+
+<h2>5 · Summary of Required Changes</h2>
+<table>
+  <thead>
+    <tr><th>File</th><th>Change</th><th>Design</th><th>Size</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>src/include/buffer.h</code></td>
+      <td><code>raw_factory_t</code> + <code>_raw_factory</code> on <code>buffer::list</code>. Not propagated on copy.</td>
+      <td>A</td>
+      <td><span class="tag tag-blue">~15 lines</span></td>
+    </tr>
+    <tr>
+      <td><code>src/blk/BlockDevice.h</code></td>
+      <td><code>std::unique_ptr&lt;RdmaReadBuffer&gt; rdma_buf</code> + <code>rdma_pre_write_hook</code> on <code>IOContext</code>.</td>
+      <td>B</td>
+      <td><span class="tag tag-blue">~10 lines</span></td>
+    </tr>
+    <tr>
+      <td><code>src/blk/kernel/KernelDevice.h</code></td>
+      <td>Add <code>ibv_cq* rdma_write_cq_</code>, <code>ibv_pd* rdma_pd_</code>, <code>_post_rdma_write()</code>, <code>_poll_rdma_completions()</code>, <code>_complete_ioc()</code>.</td>
+      <td>B</td>
+      <td><span class="tag tag-blue">~20 lines</span></td>
+    </tr>
+    <tr>
+      <td><code>src/blk/kernel/KernelDevice.cc</code></td>
+      <td>Modify <code>aio_read()</code> for RDMA path (skip allocation, use provided ptr). Refactor <code>_aio_thread()</code> to poll <code>pending_rdma</code> list. Implement <code>_post_rdma_write()</code> and <code>_poll_rdma_completions()</code>. Create/destroy <code>rdma_write_cq_</code> in open/close. Modify <code>bdev_aio_poll_ms</code> timeout logic.</td>
+      <td>A+B</td>
+      <td><span class="tag tag-amber">~120 lines</span></td>
+    </tr>
+    <tr>
+      <td><code>src/os/ObjectStore.h</code></td>
+      <td><code>RdmaWriteToken</code> struct. <code>read_dest_t</code> variant. New pure virtual <code>read(…, read_dest_t, …)</code>. Existing <code>read(…, bufferlist&amp;, …)</code> becomes inline wrapper.</td>
+      <td>B</td>
+      <td><span class="tag tag-blue">~30 lines</span></td>
+    </tr>
+    <tr>
+      <td><code>src/os/bluestore/BlueStore.h/.cc</code></td>
+      <td><code>RdmaReadBuffer</code> struct. <code>_do_read_rdma()</code>, <code>_prepare_read_ioc_rdma()</code>, <code>_verify_csum_rdma()</code>, <code>_do_read_then_rdma_copy()</code> fallback. Implement <code>read(…, read_dest_t, …)</code>. Handle cached regions copy-in.</td>
+      <td>B</td>
+      <td><span class="tag tag-amber">~200 lines</span></td>
+    </tr>
+    <tr>
+      <td><code>src/msg/async/rdma/RdmaBufferPool.h/.cc</code> <em>(new)</em></td>
+      <td><code>rdma_raw_marker_t</code>, <code>rdma_buffer_raw</code>, <code>RdmaBufferPool</code> with <code>ibv_reg_mr</code> at init, lock-free recycle queue, <code>lkey_of_raw()</code>/<code>rkey_of_raw()</code>.</td>
+      <td>A+B</td>
+      <td><span class="tag tag-amber">~150 lines</span></td>
+    </tr>
+    <tr>
+      <td><code>src/osd/ECMsgTypes.h</code></td>
+      <td>Add <code>rdma_completed</code> map to <code>ECSubReadReply</code>.</td>
+      <td>B</td>
+      <td><span class="tag tag-blue">~5 lines</span></td>
+    </tr>
+    <tr>
+      <td><code>src/osd/ECBackend.cc</code></td>
+      <td>Use <code>read_dest_t{token}</code> on eligible fast path in <code>handle_sub_read()</code>. Skip decode for <code>rdma_completed</code> ranges in completer.</td>
+      <td>B</td>
+      <td><span class="tag tag-amber">~40 lines</span></td>
+    </tr>
+  </tbody>
+</table>
+
+
+<h2>6 · Constraints and Fallback Conditions</h2>
+<table>
+  <thead><tr><th>Condition</th><th>Action</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>Any blob is compressed</td>
+      <td>Fall back to <code>_do_read_then_rdma_copy()</code>: normal read into bufferlist, then post RDMA WRITE from ECCommon (Design A path). One CPU copy.</td>
+    </tr>
+    <tr>
+      <td>RdmaBufferPool exhausted at read time</td>
+      <td>Same fallback. Pool sizing must account for max concurrent EC reads.</td>
+    </tr>
+    <tr>
+      <td>EC decode required (degraded / recovery)</td>
+      <td>Design B inapplicable. Use Design A: data returned as bufferlist, decoded on primary, then RDMA'd.</td>
+    </tr>
+    <tr>
+      <td>Some regions already in buffer cache</td>
+      <td>Cached fraction is memcpy'd into the shared buffer before RDMA post (unavoidable — the data exists in cache as existing allocations). Common case is cache miss for large EC reads.</td>
+    </tr>
+    <tr>
+      <td>Checksum failure detected in pre-write hook</td>
+      <td>RDMA write is not posted. <code>IOContext</code> is completed with <code>-EIO</code>. <code>_do_read_rdma()</code> returns error; BlueStore may retry (consistent with existing retry logic in <code>_do_read()</code>).</td>
+    </tr>
+    <tr>
+      <td>RDMA write CQE returns error status</td>
+      <td><code>_poll_rdma_completions()</code> sets <code>ioc-&gt;set_return_value(-EIO)</code> and completes. Buffer is recycled to pool regardless.</td>
+    </tr>
+    <tr>
+      <td>RDMA write timeout / CQE never arrives</td>
+      <td>Detected via a deadline stored in <code>RdmaReadBuffer</code>; the AIO thread's loop checks it each iteration and aborts after a configurable timeout.</td>
+    </tr>
+  </tbody>
+</table>
+
+</div>
+<footer>Made with IBM Bob</footer>
+</body>
+</html>
