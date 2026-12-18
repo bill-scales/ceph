@@ -102,8 +102,8 @@ Only one consumer exists: RGW (`rgw_rados.cc` uses `op.read()` + `op.set_rdma_de
 #### Not in Scope
 
 - The OSD-side transport, placement plans, wire encoding of `delivery_t` / `oob_result_t`.
-- Window registration, token creation and fencing (owned by the caller; RGW has
-  `rgw_rdma_fence.h`).
+- Window registration and token creation (owned by the caller). Fencing is owned by the
+  Objecter (see [`rdma-lease-and-fencing.md`](rdma-lease-and-fencing.md:1)).
 - RDMA for control-path operations: omap, xattrs, class calls, watch/notify, snapshots,
   pool/mon/mgr commands, locks, `checksum`, `stat`, `writesame` (see tables).
 - Scatter-gather tokens (one op naming several windows). One op = one contiguous window.
@@ -122,8 +122,9 @@ Only one consumer exists: RGW (`rgw_rados.cc` uses `op.read()` + `op.set_rdma_de
   (`read_push_possible()` in `src/osd/oob_read_delivery.cc` currently declines these).
 - Client-side `SplitOp` fan-out of descriptors for sparse reads (see 3.6.4).
 - OSD support for pushing the data section of a `COPY_GET` reply (new).
-- `require_osd_release` `umbrella` and the pool `rdma_delivery_lease` / `rdma_delivery_drain`
-  options (already in the prototype).
+- `require_osd_release` `umbrella` and the `OSDMap` RDMA timing parameters (`rdma_delivery_lease`,
+  `rdma_delivery_drain`, `rdma_cutoff_late_tolerance`) populated from `mon_rdma_*` options
+  (see [`rdma-lease-and-fencing.md`](rdma-lease-and-fencing.md:1) 3.11).
 
 ### Customers & Stakeholders
 
@@ -280,9 +281,9 @@ surface frozen forever). To be confirmed with the Project Manager and Dev/Test a
 2. Common types + Objecter `_rdma` builders + librados C++ `Object*Operation` `_rdma`;
    RGW migrated; prototype names removed.
 3. Sparse read: OSD EC-direct, `SplitOp`, API semantics, tests.
-4. `IoCtx` sync/aio wrappers and neorados (including its lease/drain accessors).
+4. `IoCtx` sync/aio wrappers and neorados (including its `get_rdma_timing()`, 3.6.9).
 5. Truncate-aware and scatter/gather Objecter helpers and CephFS `Filer` wrappers (3.6.8, decisions Q8, Q14).
-6. C API (including lease/drain accessors; no C sparse read in the first release).
+6. C API (including `rados_get_rdma_timing()`; no C sparse read in the first release).
 7. Copy-get delivery (Objecter + OSD).
 8. Documentation and DST material complete.
 
@@ -318,7 +319,7 @@ surface frozen forever). To be confirmed with the Project Manager and Dev/Test a
 | Cluster `require_osd_release` below `umbrella` | Read: served inline, `DECLINED`. Write: `-EOPNOTSUPP`, nothing sent | Fall back to the buffer API |
 | OSD cannot or will not push (read) | Read succeeds with inline data (or `-EOPNOTSUPP`, see D1), `bytes == 0` | Treat as inline |
 | OSD cannot pull (write) | `-EOPNOTSUPP` (nothing read from the window) or `-EIO` (read failed) | `-EOPNOTSUPP`: resend inline; `-EIO`: fence window, retry |
-| Op times out or is cancelled | `result` has no flags | Wait lease + drain + tolerance before reusing the window (existing rule) |
+| Op times out or is cancelled | Default: deferred completion; Early: `NO_REPLY` and `quiet_at` | Default: wait for completion; Early: wait for `rdma_quiet_t` release callback (`s + A`). `rados_osd_op_timeout` is fully supported |
 | `_rdma` call used on an op type it does not apply to | Compile error (function does not exist) | n/a — this is an advantage of dedicated functions over a modifier |
 | Caller frees `result` / fallback buffer before completion | Undefined behaviour | Documented lifetime rule (3.4.4) |
 
@@ -329,8 +330,9 @@ extended in this work).
 
 ### Cluster Log & Health Checks
 
-No new cluster log events or health checks. (Pool lease/drain health checks are part of
-the prototype and unchanged.)
+No new cluster log events or health checks. RDMA timing parameters are centralized in
+the `OSDMap` (`mon_rdma_delivery_lease`, `mon_rdma_delivery_drain`, `mon_rdma_cutoff_late_tolerance`).
+Pool-level lease/drain settings are removed.
 
 ### Other API Interfaces
 
@@ -453,9 +455,10 @@ Two gaps in the existing C API affect this:
    the first release has no sparse read in the C API, with or without a token.** If C
    sparse reads are wanted later, the plain `rados_read_op_sparse_read()` /
    `rados_aio_sparse_read()` pair and the `_rdma` siblings are added together.
-2. **There are no C equivalents of `IoCtx::pool_rdma_delivery_lease()/_drain()`**; a C
-   caller cannot compute when it may reuse an abandoned window. Add
-   `rados_ioctx_pool_rdma_delivery_lease()` and `_drain()`.
+2. **There is no C equivalent of the cluster's RDMA timing values.** The per-pool accessors
+   `IoCtx::pool_rdma_delivery_lease()/_drain()` are removed (the values are cluster-wide,
+   `rdma-lease-and-fencing.md` 3.11), and their C counterparts are not added. Add
+   `rados_get_rdma_timing()` instead (3.6.9).
 
 ### 3.3 Naming conventions
 
@@ -488,8 +491,16 @@ binding generator or a documentation check needs.
 ```cpp
 namespace librados {
 
-inline constexpr uint32_t RDMA_WANT_CRC64  = 1;   // = delivery_t::FLAG_CRC64NVME
-inline constexpr uint32_t RDMA_WANT_CRC32C = 8;   // = delivery_t::FLAG_CRC32C
+inline constexpr uint32_t RDMA_WANT_CRC64  = 1;   // = rdma_delivery_t::FLAG_CRC64NVME
+inline constexpr uint32_t RDMA_WANT_CRC32C = 8;   // = rdma_delivery_t::FLAG_CRC32C
+
+// Release object for EARLY_COMPLETION requests. Reference counted. Wraps ceph::rdma::lease::quiet_t.
+class rdma_quiet_t {
+ public:
+  static std::shared_ptr<rdma_quiet_t> create(std::function<void()> on_quiet);
+  ceph::mono_clock::time_point quiet_at() const;   // latest known; a hint, not the signal
+  void cancel();                                   // disarms on_quiet so destruction does not invoke it
+};
 
 struct rdma_range_t {            // was ObjectOperation::rdma_delivery_range
   uint64_t ofs = 0, len = 0, crc64 = 0;
@@ -498,24 +509,41 @@ struct rdma_range_t {            // was ObjectOperation::rdma_delivery_range
 
 struct rdma_result_t {           // was ObjectOperation::rdma_delivery_result
   uint64_t bytes = 0;
-  uint64_t crc64 = 0;
   uint32_t flags = 0;            // CRC64_VALID, CRC32C_VALID, COMBINABLE, RANGES,
-                                 // DECLINED, LANDED, RESENT (unchanged values)
+                                 // DECLINED, LANDED, RESENT, NO_REPLY, QUIET
+  static constexpr uint32_t NO_REPLY = 1u << 7;  // timed out / cancelled; no OSD report
+  static constexpr uint32_t QUIET    = 1u << 8;  // early mode: nothing pending for this op
+  ceph::mono_clock::time_point quiet_at;         // early mode, when not QUIET
   std::vector<rdma_range_t> ranges;
-  uint32_t crc32c = 0;
-  /* flag constants: unchanged from the prototype */
+  std::optional<uint64_t> crc64() const;
+  std::optional<uint32_t> crc32c() const;
 };
 
 struct rdma_token_t {
+  static constexpr uint32_t EARLY_COMPLETION = 1u << 4;
+
   explicit rdma_token_t(std::string token_, uint64_t base_offset_ = 0,
                         uint32_t flags_ = 0, rdma_result_t *result_ = nullptr,
-                        bufferlist *fallback_ = nullptr);
+                        bufferlist *fallback_ = nullptr,
+                        std::shared_ptr<rdma_quiet_t> quiet_ = nullptr);
   std::string   token;           // opaque; <= RDMA_TOKEN_MAX_LEN
   uint64_t      base_offset;     // window offset of the op's first byte
-  uint32_t      flags;           // RDMA_WANT_*
+  uint32_t      flags;           // RDMA_WANT_*, EARLY_COMPLETION
   rdma_result_t *result;         // optional; reset when the op is built
   bufferlist    *fallback;       // reads only: where inline data goes (see D1)
+  std::shared_ptr<rdma_quiet_t> quiet; // required with EARLY_COMPLETION
 };
+
+class rdma_crc_fold {
+ public:
+  rdma_crc_fold(uint32_t want_flags);
+  void append(const rdma_result_t&);
+  std::optional<uint64_t> crc64() const;
+  std::optional<uint32_t> crc32c() const;
+};
+
+enum class rdma_advice_t { OK, NO_TRANSPORT, CLUSTER_TOO_OLD };
+int IoCtx::rdma_advice(const std::string& token, rdma_dir dir, rdma_advice_t *advice);
 }
 ```
 
@@ -534,6 +562,12 @@ is stored in the op); only `result` and `fallback` are pointers that must outliv
 #### 3.4.2 C types
 
 ```c
+typedef struct rados_rdma_quiet *rados_rdma_quiet_t;
+typedef void (*rados_rdma_quiet_cb_t)(void *arg);   /* must not block */
+int  rados_rdma_quiet_create(rados_rdma_quiet_cb_t cb, void *arg, rados_rdma_quiet_t *out);
+void rados_rdma_quiet_put(rados_rdma_quiet_t q);    /* drop caller reference */
+int  rados_rdma_advice(rados_ioctx_t io, const char *token, int dir, int *advice);
+
 typedef struct rados_rdma_range {
   uint64_t ofs, len, crc64;
   uint32_t crc32c;
@@ -542,7 +576,7 @@ typedef struct rados_rdma_range {
 typedef struct rados_rdma_result {
   uint64_t bytes;
   uint64_t crc64;
-  uint32_t flags;               /* LIBRADOS_RDMA_RESULT_* */
+  uint32_t flags;               /* LIBRADOS_RDMA_RESULT_*, NO_REPLY, QUIET */
   uint32_t crc32c;
   rados_rdma_range_t *ranges;   /* in: caller array, may be NULL          */
   uint32_t ranges_capacity;     /* in: entries in ranges[]                */
@@ -552,11 +586,12 @@ typedef struct rados_rdma_result {
 typedef struct rados_rdma_token {
   const char *token;            /* NUL-terminated, <= 640 chars           */
   uint64_t base_offset;
-  uint32_t flags;               /* LIBRADOS_RDMA_WANT_*                    */
+  uint32_t flags;               /* LIBRADOS_RDMA_WANT_*, EARLY_COMPLETION */
   uint32_t reserved;            /* must be 0                               */
   rados_rdma_result_t *result;  /* optional                                */
   char *fallback_buf;           /* reads only, optional (D1)               */
   size_t fallback_len;
+  rados_rdma_quiet_t quiet;     /* required with EARLY_COMPLETION          */
 } rados_rdma_token_t;
 ```
 
@@ -567,23 +602,64 @@ by writing past the array. Tokens are ASCII (cuObject descriptors are 81 charact
 
 #### 3.4.3 neorados types
 
-`neorados::rdma_token` and `neorados::rdma_result` mirror the C++ librados types (neorados
-must not include `librados.hpp`), using `ceph::buffer::list *fallback`. Each `_rdma` method
-on `ReadOp`/`WriteOp` has the `&` and `&&` forms (N7). `RADOS::execute()` is unchanged.
+neorados must not include `librados.hpp`, so it aliases/adapts the neutral client-part types in `ceph::rdma::lease` and `ceph::rdma::crc_fold`:
+
+```cpp
+namespace neorados {
+
+using rdma_advice_t = ceph::rdma::lease::advice_t;
+
+// Release object for EARLY_COMPLETION requests in neorados.
+class rdma_quiet {
+ public:
+  static std::shared_ptr<rdma_quiet> create(fu2::unique_function<void()> on_quiet);
+  ceph::mono_clock::time_point quiet_at() const;
+  void cancel();
+};
+
+struct rdma_result {
+  uint64_t bytes = 0;
+  uint32_t flags = 0;            // NO_REPLY, QUIET, etc.
+  static constexpr uint32_t NO_REPLY = 1u << 7;
+  static constexpr uint32_t QUIET    = 1u << 8;
+  ceph::mono_clock::time_point quiet_at;
+  std::vector<rdma_range_t> ranges;
+  std::optional<uint64_t> crc64() const;
+  std::optional<uint32_t> crc32c() const;
+};
+
+struct rdma_token {
+  static constexpr uint32_t EARLY_COMPLETION = 1u << 4;
+  std::string token;
+  uint64_t base_offset = 0;
+  uint32_t flags = 0;
+  rdma_result *result = nullptr;
+  ceph::buffer::list *fallback = nullptr;
+  std::shared_ptr<rdma_quiet> quiet;
+};
+
+class rdma_crc_fold { /* wraps ceph::rdma::crc_fold */ };
+
+template<typename CompletionToken>
+auto RADOS::rdma_advice(const std::string& token, rdma_dir dir, CompletionToken&& c);
+}
+```
 
 #### 3.4.4 Lifetime and threading rules (documented per call)
 
 - The token string is copied at build time; the caller may free it immediately.
-- `result` and `fallback` must stay valid until the completion fires **or** the op is
-  cancelled/times out *and* the window-reuse interval (lease + drain + tolerance, as
-  already documented) has passed. A late reply to an abandoned op is dropped; it does not
-  write `result`.
-- `result` is reset when the op is **built** and filled once, by the reply, before the
-  completion runs (existing behaviour of `rdma_oob_handler`). It is written by the
+- `result` and `fallback` must stay valid until the completion fires (default mode) or until the
+  `rdma_quiet_t` release callback runs (early completion mode).
+- **Default mode:** The Objecter defers delivery of completion and result handling until `max(reply, quiet_at)`
+  (or `s + A` on timeout/cancel). When the completion runs, the window is quiet and safe to reuse.
+- **Early mode:** The completion fires on reply. `result` indicates whether the window is already quiet (`QUIET`)
+  or when it will be (`quiet_at`). The caller-supplied `rdma_quiet_t` is retained by the Objecter until `quiet_at`,
+  and its `on_quiet` callback executes once all references are dropped.
+- On cancel or timeout, `NO_REPLY` is set. Default mode defers completion to `s + A`; early mode completes
+  immediately and holds `rdma_quiet_t` until `s + A`.
+- `result` is reset when the op is **built** and filled once before the completion runs. It is written by the
   Objecter/finisher thread; read it only after completion.
-- Window ownership rules (do not touch the window while an op is in flight; fence on
-  abandonment) are unchanged from `rdma_token.h` and are restated in each function's
-  Doxygen.
+- Shutdown: pending deferrals and releases are discarded without running callbacks.
 
 #### 3.4.5 Semantic decisions
 
@@ -749,7 +825,7 @@ coupling of the prototype disappears.
 | `checksum, remove, trunc, mapext, stat, stat2, getxattr(s), setxattr, rmxattr, tmap_update, lock_*, break_lock, list_lockers, notify*, watch*, hit_set_get, set_alloc_hint*, cache_*, snap_*, selfmanaged_*` | small/none | — | N | — | |
 | `omap_get_vals(2)`, `omap_get_keys(2)`, `omap_get_header`, `omap_get_vals_by_keys`, `omap_set`, `omap_set_header` | containers | — | N | — | decision Q5 |
 | `operate(oid, ObjectWriteOperation*, …)`, `operate(oid, ObjectReadOperation*, pbl, …)` | via op | — | N (no change) | — | carry per-op RDMA state already |
-| `pool_rdma_delivery_lease`, `pool_rdma_delivery_drain` | — | — | exists | — | keep names (they pre-date this scheme and are not data ops) |
+| `pool_rdma_delivery_lease`, `pool_rdma_delivery_drain` | — | — | exists | — | **removed**: the values are cluster-wide, not per pool (`rdma-lease-and-fencing.md` 3.11). Replaced by `Rados::get_rdma_timing()` (3.6.9) |
 
 #### 3.5.5 librados C++ — `IoCtx` asynchronous
 
@@ -798,7 +874,7 @@ untouched.
 | `rados_write_op_omap_set(2)`, `rados_read_op_omap_get_vals(2)` | arrays/iterators | — | N | — | decision Q5 |
 | `rados_checksum`, `rados_read_op_checksum`, `rados_getxattr`, `rados_setxattr`, `rados_aio_getxattr(s)`, `rados_aio_setxattr`, `rados_write_op_setxattr`, `rados_*_op_stat`, `rados_notify2`, `rados_aio_notify`, watch, lock, snap, … | small | — | N | — | |
 | `rados_write_op_operate(2)`, `rados_aio_write_op_operate(2)`, `rados_read_op_operate`, `rados_aio_read_op_operate` | via op | — | N (no change) | — | |
-| *(none)* | — | — | Y | `rados_ioctx_pool_rdma_delivery_lease`, `rados_ioctx_pool_rdma_delivery_drain` | support: C parity with `IoCtx::pool_rdma_delivery_*` |
+| *(none)* | — | — | Y | `rados_get_rdma_timing(cluster, &timing)` | support: C parity with `Rados::get_rdma_timing()` (3.6.9) |
 
 #### 3.5.7 neorados (`src/include/neorados/RADOS.hpp`)
 
@@ -816,7 +892,7 @@ untouched.
 | `ReadOp::get_xattr(s)`, `stat`, `checksum<T>`, `list_snaps`, `list_watchers`, `get_omap_header`; `WriteOp::create, remove, truncate, zero, rmxattr, setxattr, rollback, set_omap_header, clear_omap, rm_omap_*, set_alloc_hint, set_mtime, …` | small/none | — | N | — | |
 | `RADOS::execute(Object, IOContext, ReadOp/WriteOp, …)` | via op | — | N (no change) | — | |
 | `RADOS::notify`, `mon_command`, `osd_command`, `pg_command`, `mgr_command`, `watch` | small | — | N | — | |
-| *(none)* | — | — | **Y** | `RADOS::pool_rdma_delivery_lease()` and `pool_rdma_delivery_drain()` (async, completion token) | decision Q12; needed for window reuse; neorados has none today. New functions with no non-RDMA sibling, like the C and C++ `pool_rdma_delivery_*` accessors |
+| *(none)* | — | — | **Y** | `RADOS::get_rdma_timing()` (async, completion token) | decisions Q12 and Q15; replaces the lease and drain accessors that Q12 added. New function with no non-RDMA sibling, like `Rados::get_rdma_timing()` (3.6.9) |
 
 #### 3.5.8 Other layers
 
@@ -838,11 +914,13 @@ untouched.
 | Objecter helpers | 6 (`read_trunc_rdma`, `write_trunc_rdma`, `sg_read_rdma`, `sg_read_trunc_rdma`, `sg_write_rdma`, `sg_write_trunc_rdma`) | — |
 | CephFS `Filer` | 4 (`read_rdma`, `read_trunc_rdma`, `write_rdma`, `write_trunc_rdma`) | — |
 | librados C++ `Object*Operation` | 5 | `set_rdma_delivery`, `write_pulled`, `write_full_pulled` |
+| librados C++ `Rados` / `IoCtx` | 2 (`get_rdma_timing`, `rdma_advice`) | `IoCtx::pool_rdma_delivery_lease`, `_drain` |
 | librados C++ `IoCtx` sync | 5 | — |
 | librados C++ `IoCtx` aio | 7 | — |
-| librados C | 12 (+2 support: lease, drain) | — |
-| neorados | 5 (10 declarations with `&`/`&&`) (+2 support: lease, drain) | — |
-| **Total (Y rows only)** | **≈ 56 (including 4 lease/drain accessors)** | |
+| librados C | 15 (12 ops + `rados_get_rdma_timing`, `rados_rdma_advice`, `rados_rdma_quiet_create/put`) | — |
+| neorados | 7 (14 declarations with `&`/`&&`) (`get_rdma_timing`, `rdma_advice`, 5 op families) | — |
+| Support utilities | `rdma_crc_fold`, `rdma_quiet_t` (and C/neorados equivalents) | — |
+| **Total (Y rows only)** | **≈ 60** | |
 
 ### 3.6 Detailed design
 
@@ -850,12 +928,12 @@ untouched.
 
 | Component | Responsibility |
 |---|---|
-| `ceph::rdma::delivery_t` (`common/rdma_token.h`) | Wire descriptor. **Unchanged.** |
+| `ceph::rdma::rdma_delivery_t` (`src/rdma/rdma_token.h`) | Wire descriptor. Gains `int64_t send_stamp` for lease origin. |
 | `ObjectOperation::*_rdma` builders | Add the op, set `rdma_delivery.back()` and install the result handler in one step. Only place that touches `rdma_delivery` |
-| `librados::rdma_token_t` / `rados_rdma_token_t` / `neorados::rdma_token` | Public value types; validated and converted to `delivery_t` + handler by the librados/neorados layer |
-| `rdma_result.h` (`copy_rdma_result`) | Wire `oob_result_t` → public result. Exists for C++ librados; the C and neorados layers need equivalents |
+| `librados::rdma_token_t` / `rados_rdma_token_t` / `neorados::rdma_token` | Public value types; validated and converted to `rdma_delivery_t` + handler by the librados/neorados layer |
+| `rdma_result.h` (`copy_rdma_result`) | Wire `rdma_result_t` → public result. Exists for C++ librados; C and neorados layers adapt equivalents |
 | `IoCtxImpl` `_rdma` wrappers | Build an `ObjectOperation` and call `operate`/`aio_operate` |
-| `Objecter` | Unchanged: withholds descriptors below `umbrella`, settles/resend rules, split-read fan-out |
+| `Objecter` | Implements lease origin, timeout handling, dynamic fence deferral (`max_quiet`), clock sync via `MOSDClockPing`, settlement and split-read fan-out |
 
 #### 3.6.2 Correctness argument
 
@@ -953,17 +1031,15 @@ Proposal:
   after an asynchronous read and needs the push to run in that callback; replicated pools
   use `objects_read_sync`.
 - Result: `result->bytes` is the data length placed. The `cursor.data_offset` advance is
-  unchanged, so the caller's loop is unchanged; each chunk can reuse the same window
-  because `_copy_some()` is serial per copy op.
+  unchanged, so the caller's loop is unchanged.
 - Advisory like a read: on decline the reply carries `data` inline and the existing code
   path in `_copy_some()` uses `cop->data` as today.
-- The window belongs to the *destination* OSD, so the token comes from the OSD's own
-  endpoint (which transports an OSD offers is OSD configuration, e.g. the
-  `oob_cluster_transport` option). Lease: the pool
-  `rdma_delivery_lease` of the pool being read from applies. Whether the destination OSD
-  must also fence abandoned chunks (copy op cancelled by interval change) was agreed in
-  review 1 as: a window per chunk, reusing the lease/drain rule (Q7); the OSD owners still
-  confirm the fencing detail.
+- **Buffer allocation and fencing (Kind 3):** The buffer belongs to the *destination* OSD
+  and is allocated from the OSD Arena (one buffer per chunk). The destination OSD submits
+  the op in **early completion mode** (`EARLY_COMPLETION`) with an `rdma_quiet_t` whose
+  `on_quiet` callback frees or recycles the buffer. If the copy op is cancelled or an
+  interval change occurs, the OSD's Objecter retains the `rdma_quiet_t` reference until
+  `s + A` before running the callback, safely fencing the memory.
 
 #### 3.6.6 Security
 
@@ -1056,6 +1132,94 @@ To support striped layouts without requiring wire protocol or OSD-side changes, 
 
 **Out.** `ObjectCacher`/`ObjecterWriteback` do not get an `_rdma` path (see 3.5.8).
 
+#### 3.6.9 Cluster RDMA timing for callers outside the Objecter: `get_rdma_timing()`
+
+**What is needed, and why.** The delivery lease, the drain and the late tolerance are three cluster-wide values in the `OSDMap` (`rdma-lease-and-fencing.md` 3.11). That design removes the per-pool accessors `IoCtx::pool_rdma_delivery_lease()` / `_drain()`, because the values no longer belong to a pool, and keeps the values internal to the library. This is enough for every RADOS op: the Objecter reads the values itself when it stamps an attempt and applies the fence (`rdma-lease-and-fencing.md` 3.2, 3.9).
+
+It is not enough for a caller that moves data **without a RADOS op** and has to bound that transfer with the same values. RGW is that caller. A staged GET or PUT calls `RDMAExecutor::rdma_push()` or `rdma_pull()` directly ([`rdma-component-design.md`](rdma-component-design.md:1) 3.5.4). Those calls take `rdma_bounds` built from `timing.bounds_from(now)`. The transfer does not pass through the Objecter, so nothing there hands RGW the values, and with the pool accessors gone RGW uses `get_rdma_timing()` (which wraps `ceph::rdma::lease::timing_from(osdmap)`).
+
+A second reason is a map change. A change to any of the three values is one `OSDMap` epoch in which every pool is force-resent and every PG re-peers (`rdma-lease-and-fencing.md` 3.11). A staged transfer that spans such an epoch is bounded by the old values and gets no help from the new ones, so it can simply time out. The caller must therefore read the values when each transfer starts, and not once at start-up, and must be able to tell which map they came from.
+
+**Alternatives that were rejected.**
+
+| Alternative | Why not |
+|---|---|
+| Keep `IoCtx::pool_rdma_delivery_lease()` / `_drain()` | The values are not per pool any more (they are in the `OSDMap`, because with tiering a client could not know which pool's values governed a transfer). An `IoCtx` argument would be ignored, and the tolerance has no accessor at all |
+| A RGW option (or RGW reading `mon_rdma_delivery_lease` from its own configuration) | The `mon_rdma_*` options are read by the monitor. A copy in the RGW configuration can differ from the `OSDMap`, which is what the OSDs count with. The point of 3.11 is that nobody holds a second copy |
+| A flat cap in RGW (12 s at the largest values) | It is the prototype's `delivery_fence()`, which makes every transfer wait for the worst case when the cluster is configured lower. Also, a budget longer than the cluster's can outlive the lease that the OSDs enforce |
+| Make the Objecter carry the transfer | RGW's staged transfer is between RGW and the S3 client, with no RADOS op. Giving the Objecter a transfer job for it is a different design |
+| Expose the whole `OSDMap` | It is not a public type of librados, and the caller needs three numbers |
+
+**Interface.** The call is on the cluster handle, not on an `IoCtx`: the values are cluster-wide, and an RGW instance holds a `librados::Rados` (`RGWRados::rados`, `get_rados_handle()`).
+
+```cpp
+namespace librados {
+
+struct rdma_timing_t {
+  double   lease = 0;        // seconds: how long after the lease origin an OSD may still start a transfer
+  double   drain = 0;        // seconds: how long after that the transfers already started may take
+  double   tolerance = 0;    // seconds: how late a libfabric cut-off may end past lease + drain
+  uint32_t epoch = 0;        // the OSDMap epoch the values were read from
+};
+
+class Rados {
+ public:
+  /**
+   * The RDMA timing values of the cluster, from the OSDMap this client holds now.
+   * Blocks until the client has its first OSDMap (as rdma_advice() does).
+   * Returns 0 and fills *timing; or a negative errno:
+   *   -EINVAL      timing is null
+   *   -ENOTCONN    not connected
+   *   -ETIMEDOUT   no OSDMap within rados_mon_op_timeout
+   *   -EOPNOTSUPP  require_osd_release is below umbrella: the values are not published
+   *                (rdma_advice() says CLUSTER_TOO_OLD)
+   */
+  int get_rdma_timing(rdma_timing_t *timing);
+};
+}
+```
+
+```c
+typedef struct rados_rdma_timing {
+  double   lease, drain, tolerance;   /* seconds */
+  uint32_t epoch;
+  uint32_t reserved;                  /* must be 0 */
+} rados_rdma_timing_t;
+/* As the C++ call. */
+int rados_get_rdma_timing(rados_t cluster, rados_rdma_timing_t *timing);
+```
+
+```cpp
+namespace neorados {
+struct rdma_timing { double lease = 0, drain = 0, tolerance = 0; uint32_t epoch = 0; };
+// Asynchronous, as RADOS::rdma_advice(): the completion signature is
+// void(boost::system::error_code, rdma_timing). With an OSDMap (epoch != 0) it completes at
+// once (posted, not inline); otherwise it waits with Objecter::wait_for_latest_osdmap().
+template<typename CompletionToken>
+auto RADOS::get_rdma_timing(CompletionToken&& token);
+}
+```
+
+**Behaviour.**
+
+- It is a **read of the current map**, in the same way as the accessors it replaces: `RadosClient::get_rdma_timing()` calls `wait_for_osdmap()` and reads the three fields under `Objecter::with_osdmap()`. It sends nothing, allocates nothing and takes no lock beyond the map's read lock, so a call for every staged transfer is acceptable. It is not on the non-RDMA hot path.
+- The values are **a snapshot**. A map change after the call does not change them, and the caller does not need a notification: its transfer is bounded by its own budget and ends by `land_by` at the latest. `epoch` tells the caller which map the budget came from, for logs and for a test that changes the values during a transfer.
+- **The Objecter does not use this call.** It reads the values of the map each attempt is stamped with, and keeps them for that attempt (`rdma-lease-and-fencing.md` 3.11, "Nothing is compared across epochs"). This call does not change what the library fences, so a caller that ignores it, or reads a value that is already out of date, cannot weaken the fence of a RADOS op.
+- `tolerance` is not part of RGW's budget (the cuObject backend does not use it, and a libfabric cut-off bounds itself). It is returned so that a caller that computes its own fence (`A = lease + drain + tolerance`, `rdma-lease-and-fencing.md` B.3) has the same three values as the library, and so that no second accessor has to be added later.
+- Below `umbrella` no descriptor can be sent and the fields are not published, so the call fails with `-EOPNOTSUPP` and the caller does not use RDMA. It never returns made-up defaults.
+
+**How RGW uses it** (`rdma-component-design.md` 3.5.4):
+
+```cpp
+librados::rdma_timing_t t;
+if (rados.get_rdma_timing(&t) < 0)
+  return -ENOTSUP;                                 // inline HTTP, as for any other decline
+auto budget = std::chrono::milliseconds(int64_t((t.lease + t.drain) * 1000));
+ssize_t r = RDMAExecutor::rdma_pull(key, descr, plan, &in, budget);
+```
+
+**Tests** (`src/test/librados/misc_rdma_cxx.cc`, the C and neorados equivalents beside the other `_rdma` tests): the call returns the values the monitor published, and the epoch of the map they came from; a change of a `mon_rdma_*` option is seen by the next call and not by an earlier snapshot; `-EINVAL` for a null pointer; `-EOPNOTSUPP` below `umbrella`; the neorados call completes once when it has no map.
+
 ### 3.7 Upgrade & Backwards Compatibility
 
 - **Source/ABI:** additive. C++ librados: new non-virtual member functions on
@@ -1076,9 +1240,9 @@ To support striped layouts without requiring wire protocol or OSD-side changes, 
 
 ### 3.8 Limits and Config Settings
 
-No new config options. Existing: pool `rdma_delivery_lease`, `rdma_delivery_drain`,
-`osd_oob_cutoff_late_tolerance`, `RDMA_TOKEN_MAX_LEN` (640, compile-time constant, now
-also validated in the client API).
+Centralized config options: `mon_rdma_delivery_lease`, `mon_rdma_delivery_drain`,
+`mon_rdma_cutoff_late_tolerance`. Pool-level options are removed. Compile-time constant:
+`RDMA_TOKEN_MAX_LEN` (640, validated in the client API).
 
 ### 3.9 Security & Packaging
 
@@ -1124,9 +1288,9 @@ To ensure functional equivalence with non-RDMA data paths, every data-path opera
 | Target Layer | Test File Strategy | Estimated New RDMA Tests | Scope & Scenarios Covered |
 |---|---|---|---|
 | **Objecter & Core Descriptors** | `src/test/osdc/test_rdma_delivery.cc` | ~20 new tests (total ~50) | `ObjectOperation` `*_rdma` builders, `take_rdma()` in all prepare paths, truncate helpers (`read_trunc_rdma`, `write_trunc_rdma`), scatter/gather helpers (`sg_*_rdma`), copy-get chunk delivery, descriptor alignment invariants (`I1`, `I2`). |
-| **librados C++ API** | `src/test/librados/io_rdma_cxx.cc`<br>`src/test/librados/aio_rdma_cxx.cc`<br>`src/test/librados/split_op_rdma_cxx.cc`<br>`src/test/librados/misc_rdma_cxx.cc` | ~40 new tests | Sync `IoCtx::*_rdma`, `IoCtx::aio_*_rdma`, compound `ObjectReadOperation`/`ObjectWriteOperation` `*_rdma`, sparse read with logical hole placement (D3), return value semantics (D2), fallback sink handling (D1), split-op all-or-nothing retry (D6), lease/drain accessors. |
-| **librados C API** | `src/test/librados/io_rdma.cc`<br>`src/test/librados/aio_rdma.cc`<br>`src/test/librados/c_read_operations_rdma.cc`<br>`src/test/librados/c_write_operations_rdma.cc` | ~30 new tests | C sync `rados_*_rdma`, C aio `rados_aio_*_rdma`, C op builders `rados_read_op_*_rdma` / `rados_write_op_*_rdma`, C struct layout assertions (`sizeof`, member offsets, `reserved == 0`), lease/drain accessors. |
-| **neorados API** | `src/test/neorados/read_operations_rdma.cc`<br>`src/test/neorados/write_operations_rdma.cc`<br>`src/test/neorados/io_rdma.cc` | ~20 new tests | `ReadOp::*_rdma` and `WriteOp::*_rdma` (`&` and `&&` overloads), coroutine completions, async lease/drain accessors, `error_code` mapping (`-EOPNOTSUPP`). |
+| **librados C++ API** | `src/test/librados/io_rdma_cxx.cc`<br>`src/test/librados/aio_rdma_cxx.cc`<br>`src/test/librados/split_op_rdma_cxx.cc`<br>`src/test/librados/misc_rdma_cxx.cc` | ~40 new tests | Sync `IoCtx::*_rdma`, `IoCtx::aio_*_rdma`, compound `ObjectReadOperation`/`ObjectWriteOperation` `*_rdma`, sparse read with logical hole placement (D3), return value semantics (D2), fallback sink handling (D1), split-op all-or-nothing retry (D6). The `Rados::get_rdma_timing()` tests are in `src/test/librados/misc_rdma_cxx.cc` (3.6.9). |
+| **librados C API** | `src/test/librados/io_rdma.cc`<br>`src/test/librados/aio_rdma.cc`<br>`src/test/librados/c_read_operations_rdma.cc`<br>`src/test/librados/c_write_operations_rdma.cc` | ~30 new tests | C sync `rados_*_rdma`, C aio `rados_aio_*_rdma`, C op builders `rados_read_op_*_rdma` / `rados_write_op_*_rdma`, C struct layout assertions (`sizeof`, member offsets, `reserved == 0`), `rados_get_rdma_timing()`. |
+| **neorados API** | `src/test/neorados/read_operations_rdma.cc`<br>`src/test/neorados/write_operations_rdma.cc`<br>`src/test/neorados/io_rdma.cc` | ~20 new tests | `ReadOp::*_rdma` and `WriteOp::*_rdma` (`&` and `&&` overloads), coroutine completions, async `get_rdma_timing()`, `error_code` mapping (`-EOPNOTSUPP`). |
 | **CephFS Filer & Striping** | `src/test/osdc/test_filer_rdma.cc` | ~12 new tests | `Filer::read_rdma`, `read_trunc_rdma`, `write_rdma`, `write_trunc_rdma` over single-fragment (`stripe_count = 1`) and striped (`stripe_count > 1`) layouts; verifies sub-op decomposition and folded results. |
 | **Total New Tests** | | **~120 new RDMA tests** | Full data-path equivalence across Objecter, librados (C/C++), neorados, and Filer. |
 
@@ -1199,8 +1363,8 @@ Not all developer systems, build environments, or CI runners have physical Infin
 | `ObjectOperation::set_rdma_delivery`, `write_pulled`, `write_full_pulled`, `rdma_delivery`, `rdma_oob_handler`, `take_rdma` | `src/osdc/Objecter.h` |
 | `Objecter::Op::rdma_*` resend/settle state, `fan_out_rdma`, `_rdma_pull_error` | `src/osdc/Objecter.{h,cc}`, `SplitOp.{h,cc}` |
 | `copy_rdma_result` | `src/librados/rdma_result.h` |
-| Wire: `delivery_t`, `oob_result_t`, `crc_range_t` | `src/common/rdma_token.h` |
-| Consumers | `src/rgw/driver/rados/rgw_rados.cc`, `rgw_putobj_processor.cc`, `src/rgw/rgw_rdma_fence.h` |
+| Wire: `rdma_delivery_t`, `rdma_result_t`, `rdma_range_t` | `src/rdma/rdma_token.h` |
+| Consumers | `src/rgw/driver/rados/rgw_rados.cc`, `rgw_putobj_processor.cc`, `src/rdma/lease/client/` |
 
 ## Appendix B — Issues resolved by previous reviews
 
@@ -1214,11 +1378,17 @@ Not all developer systems, build environments, or CI runners have physical Infin
 | Q4 | C API sparse read | **Left out of the first C release**, with and without a token; if added later, plain and `_rdma` functions are added together | 3.2; 3.5.6 |
 | Q5 | Omap with tokens? | **No** | 3.5 decisions table; omap rows are N |
 | Q6 | Return value of `read_rdma` | **Bytes read** (placed + inline). Checked against the source: it is not automatic, so the `_rdma` wrappers add `result->bytes` | D2 |
-| Q7 | Copy-get window lifetime and fencing | **Per chunk**, reusing the lease/drain rule; OSD owners still confirm the fencing detail | 3.6.5 |
+| Q7 | Copy-get window lifetime and fencing | **Per chunk**, allocated from OSD Arena, early completion mode with `rdma_quiet_t` holding the buffer | 3.6.5 |
 | Q8 | Truncate forms and `sg_read`/`sg_write` for CephFS | **Add now** (reversal of the earlier suggestion) | R9; 3.5.1, 3.5.2; new 3.6.8; milestone 5; tests |
 | Q9 | `libradosstriper`, `librbd` | **Follow-on designs (agreed, documented)** | Scope; 3.5 decisions table; 3.5.8 |
 | Q10 | Read fallback | **D1-c**: optional fallback sink; without one an inline reply is `-EOPNOTSUPP` | D1 |
 | Q11 | C struct layout | **Accepted as a proposal; the structures must be reviewed before implementation** | Note at 3.4.1; Risks |
-| Q12 | neorados lease/drain accessors | **Add (async)** | 3.5.7; milestone 4 |
+| Q12 | neorados lease/drain accessors | **Add (async)**. Superseded by Q15: the call is now `RADOS::get_rdma_timing()` | 3.5.7; milestone 4 |
 | Q13 | Mixed inline/OOB sub-ops in compound/split reads | **All-or-nothing (D6)**: if some sub-ops are placed OOB and some declined inline, retry the whole I/O inline. No hybrid state is exposed. | D6; I5; 3.6.8 |
 | Q14 | CephFS `Filer` wrappers (`read`, `read_trunc`, `write`, `write_trunc`) | **Add `_rdma` siblings now**: `read_rdma`, `read_trunc_rdma`, `write_rdma`, `write_trunc_rdma` implemented as thin wrappers over `sg_*_rdma` | R9; 3.5.8; 3.5.9; 3.6.8; milestone 5 |
+
+### B.2 Decisions from review 2
+
+| # | Question | Decision | Where applied |
+|---|---|---|---|
+| Q15 | How does RGW read the lease and drain for a staged transfer, now that the pool accessors are gone ([`rdma-component-design.md`](rdma-component-design.md:1) 3.5.4)? | **Add a read-only `Rados::get_rdma_timing(rdma_timing_t*)`** with `lease`, `drain`, `tolerance` and the map `epoch`, from the client's current `OSDMap` (wrapping `timing_from(osdmap)`); blocks for the first map like `rdma_advice()`. C (`rados_get_rdma_timing`) and neorados (`RADOS::get_rdma_timing`) parity calls replace the lease and drain accessors that Q12 and 3.2 added. The per-pool accessors are removed | 3.5.4, 3.5.6, 3.5.7, 3.5.9, 3.6.9; milestones 4 and 6 |

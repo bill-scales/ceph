@@ -15,8 +15,8 @@ where it is designed.
 
 - **Window and token.** A client registers a region of its memory with the RDMA stack and
   gives the OSD an opaque *token* that names it (a cuObject descriptor or a libfabric `ofi1`
-  token). The token travels in a per-op *delivery descriptor* (`delivery_t`,
-  `common/rdma_token.h`).
+  token). The token travels in a per-op *delivery descriptor* (`rdma_delivery_t`,
+  `src/rdma/rdma_token.h`).
 - **Push (a read).** The OSD RDMA-writes the object data into the window instead of putting it
   in the reply. This is advisory: the OSD may instead return the data *inline* in the reply,
   as if no token had been sent.
@@ -142,9 +142,10 @@ wait.
   (`MOSDPing`, `HeartbeatStamps` in `PeeringState.h`) gives each OSD bounds on its peers'
   clocks, which the PG read lease (`readable_until`, `PeeringState::proc_lease`) relies on.
   Clients cannot join that traffic, so the client ping reuses the algorithm in a new message.
-  The same lease and fence then apply *between OSDs* when one lends another a window (the EC
-  gather and, later, replicated and EC writes and pushes), with the heartbeat as the
-  calibration (3.13).
+  Between OSDs, clock calibration is used for forwarded client tokens (Kind 1) so the shard's
+  lease counts from the client's send stamp, and optionally for OSD-owned Arena buffers (Kind 2).
+  For OSD-owned Arena buffers, the fence is provided by Arena region re-keying on failure rather
+  than by client-style timer holds (3.13).
 - **Not the same lease.** The PG read lease is unrelated to the delivery lease of B.3. In
   this document "the lease" means the delivery lease.
 
@@ -161,6 +162,100 @@ wait.
 > The release for this code isn't simple as we are staging code into 10.1 (umbrella deriviative) and 11.0 (vmpire derivative) downstream and into the whiplash release upstream. We'll have a
 > separate design document to deal with that, for now we will pretend that require_osd_release >= umbrella is a sufficient gate. The important design point is that we require all OSDs to be
 > upgraded before we start using RDMA, we do not attempt to use RDMA in a mixed cluster where some OSDs support RDMA and others do not.
+---
+
+## Code Structure
+
+The lease and fencing module is split into two parts:
+- **Client part (`src/rdma/lease/client/`):** Linked into `rdma_client` and `libceph-common.so`. Contains timing calculation from `OSDMap`, pure fence rule tables, `quiet_t` release tracking, common hold scheduling (`hold_until`), clock synchronization state machine (`clock_sync`), and advice logic. Used by the Objecter and RGW staging.
+- **OSD part (`src/rdma/lease/osd/`):** Linked into `rdma_osd` (OSD process only). Contains `lease_origin`, `request_bounds`, `peer_clock_source`, and peer stamp translation (`stamp_for_peer`).
+
+See [`rdma-component-design.md`](doc/dev/osd_internals/rdma/rdma-component-design.md:1) (Section 6) for the complete directory tree and CMake targets.
+
+## The Three Kinds of Token
+
+| | Kind 1: forwarded client token | Kind 2: OSD-owned Arena buffer | Kind 3: copy-get / copy-from |
+|---|---|---|---|
+| Example | EC direct read: the primary forwards the client's token to the shards ([MSG flow 2](doc/dev/osd_internals/rdma/message-rdma-design.md:155)) | `ECSubRead` gather, `ECSubWrite`, `MOSDRepOp`, `MOSDPGPush` | `PrimaryLogPG::_copy_some()` reading from the source OSD |
+| Sent by | `MOSDECSubOpRead` | the messenger, not the Objecter | the OSD's own Objecter |
+| Memory | the client's | an Arena buffer in the initiating OSD, made remote by `buffer_token()` | an OSD buffer (allocated per chunk) |
+| Lease counted from | the client's send stamp, translated to the shard's clock | receipt, or a stamp if one is sent | the Objecter's send stamp |
+| Who fences a failed transfer | the **client** (Objecter, LF 3.2) | **nobody**: the Arena re-keys the region | the **Objecter** |
+| What the OSDs do | the shard honours the lease; the primary reports outcomes truthfully | the receiver honours the lease; the initiator reports the outcome to the Arena, which marks the region, then the buffer is freed | the source OSD acts as for any client op |
+
+The receiver cannot tell which kind it has, so it always honours the lease.
+
+## The Lease and Fence API
+
+### The Client-Part API (Common API)
+
+The Objecter and RGW staging use these:
+
+```cpp
+namespace ceph::rdma::lease {
+
+// One snapshot of the cluster's values (3.11). Built from an OSDMap.
+struct timing_t {
+  std::chrono::nanoseconds lease, drain, tolerance;   // L, Dr, Tol
+  epoch_t epoch;
+  std::chrono::nanoseconds A() const { return lease + drain + tolerance; }
+  std::chrono::nanoseconds D() const { return drain; }
+  rdma_bounds bounds_from(mono_time now) const;       // post_by = now + L, land_by = now + L + Dr
+};
+timing_t timing_from(const OSDMap&);
+
+// The rule of 3.2 as pure functions. `s` is the send time on the SENDER's own clock.
+enum class outcome { NOT_SENT, CLEAN, PARTIAL_OR_UNLANDED, NO_REPLY };
+mono_time quiet_at_for(const timing_t&, outcome, mono_time s, mono_time p /*reply time*/);
+mono_time quiet_at_from_backend(const rdma_completion&);   // RGW staged push
+mono_time max_quiet(mono_time a, mono_time b);             // per op
+
+// "Quiet at T, then call back." Shared by the Objecter and RGW staging.
+class quiet_t;                                      // refcounted, runs on_quiet at last release
+std::shared_ptr<quiet_t> quiet_create(unique_function<void()> on_quiet);
+class scheduler {                                   // supplied by the caller; one timer each
+ public:
+  virtual void schedule_at(mono_time, unique_function<void()>) = 0;
+};
+void hold_until(scheduler&, mono_time quiet_at, std::shared_ptr<quiet_t>);
+
+// Calibration state machine for a sender that has no heartbeat. No messenger inside.
+class clock_sync { /* on_ping_reply(c1,c2,o1,o2), send_stamp(now), synced(now), ... (3.8) */ };
+
+enum class advice_t;  advice_t advice(...);
+}
+```
+
+Rules for this API:
+- No type in it mentions `librados`, `neorados`, `Objecter` or `PeeringState`.
+- The per-op quiet time is one `mono_time` that only grows (`max_quiet`), as in Section 3.2's `rdma_quiet_until`.
+- The Objecter keeps its messaging (`MOSDClockPing` send and dispatch) and feeds `clock_sync`. It keeps its own timer and gives it to `hold_until` as a `scheduler`.
+
+### The OSD-Part API
+
+```cpp
+namespace ceph::rdma::lease::osd {
+
+// The receiver's rules (3.7, 3.9, 3.12). One place, used by every OSD request path.
+mono_time lease_origin(mono_time received, int64_t send_stamp);   // stamp 0 = count from receipt
+rdma_bounds request_bounds(const timing_t&, mono_time origin);    // carries drain; caps budget_left()
+
+// What the OSD must provide; implemented over HeartbeatStamps (classic) or Crimson equivalent.
+class peer_clock_source {
+ public:
+  virtual std::optional<int64_t> send_offset(int peer, mono_time mnow, epoch_t up_from,
+                                             std::chrono::nanoseconds lease) = 0;   // lb, aged
+};
+
+// Kind 1: translate the client's stamp (a reading of this OSD's mnow) into the peer's mnow.
+// Kind 2: optionally stamp the OSD's own descriptor. Nothing is returned when
+// the peer has no usable sample.
+std::optional<int64_t> stamp_for_peer(peer_clock_source&, int peer, int64_t stamp_in_my_mnow);
+}
+```
+
+There is no `quiet_at` here. For an Arena buffer the OSD tells the Arena the outcome (`buffer_rdma_complete(b, outcome)`).
+
 ---
 
 ## 1. Approach & Planning
@@ -198,7 +293,7 @@ interface. What it implements:
 | `delivered_crcs()`, `crc_fold` | Folds `COMBINABLE` / `RANGES` CRCs across stripes | Every striping client needs it |
 | `process_pulled()` result checks | `bytes != len`, CRC valid flags | A mandatory op that succeeds should guarantee it |
 | `rdma_osd_direct()`, `relay_lands()` | Can this process use the token type; do cluster writes report landed | Client-side transport capability |
-| `pool_rdma_delivery_lease()/_drain()` | Public accessors added so callers can compute the fence | Removed: parameters moved to OSDMap (3.11) |
+| `pool_rdma_delivery_lease()/_drain()` | Public accessors added so callers can compute the fence | Removed: parameters moved to OSDMap (3.11). A caller with no RADOS op (RGW's staged transfer) reads them with `Rados::get_rdma_timing()` |
 
 Notes on the table:
 
@@ -264,8 +359,9 @@ When the fence is paid (the 12 s starts at the last stripe's completion):
   be RDMA'ed directly to the client while also attempting to return data), RGW detects this
   conflict ([`rgw_op.cc:3533`](src/rgw/rgw_op.cc:3533)), logs an error, and fails the S3
   request returning HTTP 500. In the prototype, RGW had to fence the client window before
-  returning the error; in this design, all fence logic is removed from RGW and Objecter
-  handles any required fencing.
+  returning the error; in this design, the passthrough fence logic is removed from RGW and
+  Objecter handles any required fencing. (RGW's staged path keeps one fence of its own,
+  for a push it made itself: see 3.12.)
 - A failed PUT pull waits for nothing and returns 501 at once, because a pull only reads
   the client window.
 
@@ -335,12 +431,11 @@ which is progress independent of the fence. Nothing runs in parallel with the fa
   it. With `rdma_advice()` refusing OSDs below `umbrella`, a reply that is neither
   `DECLINED` nor `LANDED` is left only for a push that was cut off or a missing result
   (3.2).
-- R13. **The same lease and fence between OSDs.** A message from one OSD to another that
-  carries an RDMA window (`ECSubRead`, `ECSubWrite`, `MOSDRepOp`, `MOSDPGPush`) is counted
-  from the sender's stamp, translated by the heartbeat clock bound of the receiver, and
-  fenced by the sender at `quiet_at` counted from the send (3.13). No descriptor is sent to
-  an OSD without a usable heartbeat sample, and the set of OSDs that are pinged covers every
-  peer such a message can go to (3.13).
+- R13. **Inter-OSD token handling.** A forwarded client token (Kind 1) is counted from the
+  client's stamp, translated by heartbeat clock bounds to the receiver, and fenced by the client
+  (3.13). An OSD-owned Arena buffer (Kind 2) has its outcome reported by the initiator to the
+  Arena, which re-keys the region upon failure (3.13). An OSD copy-get (Kind 3) uses the OSD's
+  Objecter client lease and fence.
 
 #### Not in Scope
 
@@ -576,11 +671,10 @@ description. `doc/radosgw/s3-rdma.rst` sections on fencing need review.
   **Mitigation:** the sample is aged by 50 ppm, rejected when older than
   `osd_heartbeat_grace`, when its width is `L` or more, or when it is from before the peer's
   `up_from`; the consistency check of 3.8 applies; unit tests inject each case (Section 4).
-- **Risk:** changing the primary's gather quarantine to `quiet_at` (3.13) lengthens or
-  shortens a hold that today is `L + Dr` from the release.
-  **Likelihood / Impact:** Medium / Low (it is only longer where today's is too short).
-  **Mitigation:** the table in 3.13 shows each outcome; `release_window()` and both
-  executors keep their interface.
+- **Risk:** an OSD-owned Arena buffer whose transfer failed requires a region re-key (3.13).
+  **Likelihood / Impact:** Low / Low.
+  **Mitigation:** the Arena re-keys marked regions asynchronously on its worker thread once in-flight
+  operations reach zero.
 - **Risk:** a change to the lease, drain or tolerance re-peers every PG and force-resends every
   op in the cluster at once (3.11).
   **Likelihood / Impact:** Very low / Medium (a short I/O pause, then a burst of resends).
@@ -629,131 +723,22 @@ messenger gains the `MOSDClockPing` pair (3.8). No S3 interface change.
 
 ### External Changes / Interfaces
 
-All additions are to the structures proposed in `librados-rdma-api-design.md`, section 3.4.
+The concrete C++, C, and neorados API signatures are specified in [`librados-rdma-api-design.md`](librados-rdma-api-design.md:1) (Section 3.4). The lease and fencing design specifies the contracts and semantics of those interfaces:
 
-**C++ librados (neorados has its own copy, below; C gets a callback plus opaque pointer):**
+- **`rdma_quiet_t` (and neorados `rdma_quiet`, C `rados_rdma_quiet_t`):** Reference-counted release object for `EARLY_COMPLETION` requests. Built over the client-part `quiet_t`. The Objecter holds one reference per op until that op is quiet. When the last reference (including the caller's) is dropped, `on_quiet` runs once. It must not block.
+- **`EARLY_COMPLETION` flag and `rdma_token_t::quiet`:** Opt-in flag requesting early completion on reply.
+- **`rdma_result_t` result flags:**
+  - `NO_REPLY`: Client-side flag indicating the op timed out or was cancelled without an OSD report.
+  - `QUIET`: Early mode flag indicating nothing is pending for this op.
+  - `quiet_at`: Early mode time point indicating when the op will be quiet if not already `QUIET`.
+  - `crc64()`, `crc32c()`: Accessors for CRC verification.
+- **`rdma_crc_fold`:** Folds CRCs across consecutive extents in object order (wraps `ceph::rdma::crc_fold`).
+- **`rdma_advice()`:** Queries whether RDMA is supported and advisable given the token, direction, and cluster release.
+- **`get_rdma_timing()`:** Read-only accessor for cluster-wide lease, drain, tolerance, and map epoch (wraps `timing_from()`).
 
-```cpp
-namespace librados {
+**neorados wait mechanism.** `RADOS::rdma_advice()` reads the epoch with `Objecter::with_osdmap()`. If non-zero, advice is computed immediately and posted on the executor. Otherwise it waits via `Objecter::wait_for_latest_osdmap()`.
 
-// Release object for EARLY_COMPLETION requests. Reference counted. The Objecter holds
-// one reference per op until that op is quiet. When the last reference (the caller's
-// included) is dropped, on_quiet runs once unless disarmed (e.g. during Objecter shutdown).
-// It must not block.
-class rdma_quiet_t {
- public:
-  static std::shared_ptr<rdma_quiet_t> create(std::function<void()> on_quiet);
-  ceph::mono_clock::time_point quiet_at() const;   // latest known; a hint, not the signal
-  void cancel();                                   // disarms on_quiet so destruction does not invoke it
-};
-
-struct rdma_token_t {
-  /* unchanged: token, base_offset, flags, result, fallback */
-  static constexpr uint32_t EARLY_COMPLETION = ...;  // bit in flags, assigned in the API design
-  std::shared_ptr<rdma_quiet_t> quiet;               // required with EARLY_COMPLETION
-};
-
-struct rdma_result_t {
-  /* unchanged fields */
-  static constexpr uint32_t NO_REPLY = 1u << 7;      // timed out/cancelled; no OSD report
-  static constexpr uint32_t QUIET    = 1u << 8;      // early mode: nothing pending for this op
-  // client-side only flags, never on the wire; bits 0-6 are taken in oob_result_t
-  ceph::mono_clock::time_point quiet_at;             // early mode, when not QUIET
-  std::optional<uint64_t> crc64() const;             // combinable CRC, if any, see below
-  std::optional<uint32_t> crc32c() const;
-};
-
-// fold the CRCs of consecutive extents (in object order)
-class rdma_crc_fold {
- public:
-  rdma_crc_fold(uint32_t want_flags);
-  void append(const rdma_result_t&);
-  std::optional<uint64_t> crc64() const;
-  std::optional<uint32_t> crc32c() const;
-};
-
-enum class rdma_advice_t {
-  OK, NO_TRANSPORT, CLUSTER_TOO_OLD,
-};
-// Blocks until the first OSDMap has arrived (it returns at once when the client has one,
-// as it always does for an IoCtx that was created from a pool name or id). Returns 0 and
-// sets *advice, or a negative errno: -ENOTCONN, or -ETIMEDOUT after rados_mon_op_timeout.
-int IoCtx::rdma_advice(const std::string& token, rdma_dir dir, rdma_advice_t *advice);
-}
-```
-
-**C API (three functions; the token struct gains a `rados_rdma_quiet_t quiet` member):**
-
-```c
-typedef struct rados_rdma_quiet *rados_rdma_quiet_t;
-typedef void (*rados_rdma_quiet_cb_t)(void *arg);   // must not block
-int  rados_rdma_quiet_create(rados_rdma_quiet_cb_t cb, void *arg, rados_rdma_quiet_t *out);
-void rados_rdma_quiet_put(rados_rdma_quiet_t q);    // drop the caller's reference
-// Blocks for the first OSDMap as the C++ call does. Returns 0 and sets *advice (an
-// rdma_advice_t value), or a negative errno.
-int  rados_rdma_advice(rados_ioctx_t io, const char *token, int dir, int *advice);
-```
-
-**neorados.** neorados must not include `librados.hpp`, so it carries its own copy of the
-librados C++ implementation: the same classes, fields, flag bits and behaviour, in the
-`neorados` namespace, alongside the `neorados::rdma_token` / `rdma_result` of the API design (3.4.3).
-Only the callback type differs.
-
-```cpp
-namespace neorados {
-
-// Same contract as librados::rdma_quiet_t (shared by all ops of a request).
-class rdma_quiet {
- public:
-  static std::shared_ptr<rdma_quiet> create(fu2::unique_function<void()> on_quiet);
-  ceph::mono_clock::time_point quiet_at() const;
-  void cancel();
-};
-
-struct rdma_token {
-  /* unchanged: token, base_offset, flags, result, fallback */
-  static constexpr uint32_t EARLY_COMPLETION = ...;  // same bit as librados
-  std::shared_ptr<rdma_quiet> quiet;                 // required with EARLY_COMPLETION
-};
-
-struct rdma_result {
-  /* unchanged fields; NO_REPLY, QUIET, quiet_at, crc64(), crc32c() as librados::rdma_result_t */
-};
-
-class rdma_crc_fold { /* as librados::rdma_crc_fold */ };
-
-enum class rdma_advice_t { OK, NO_TRANSPORT, CLUSTER_TOO_OLD };
-// Asynchronous, because blocking for the first OSDMap on the caller's io_context can
-// deadlock (the map arrives on the same context). The completion signature is
-// void(boost::system::error_code, rdma_advice_t). When the client already has an
-// OSDMap (epoch != 0) it completes at once (posted, not inline); otherwise it waits with
-// Objecter::wait_for_latest_osdmap() and completes when that returns. See below.
-template<typename CompletionToken>
-auto RADOS::rdma_advice(const std::string& token, rdma_dir dir, CompletionToken&& c);
-}
-```
-
-**neorados wait mechanism.** `RADOS::rdma_advice()` reads the epoch with
-`Objecter::with_osdmap()`. If it is non-zero, the advice is computed and the completion is
-posted on the executor. Otherwise it calls `Objecter::wait_for_latest_osdmap()`, the call
-`RADOS::lookup_pool_` already uses, and computes the advice in its completion, with
-the map the Objecter then holds. A non-zero error code from the wait is passed to the
-caller's completion with no advice (`rdma_advice_t::NO_TRANSPORT` is not used for errors).
-`wait_for_latest_osdmap()` asks the monitor for the newest map version and completes
-once the Objecter holds that map, so one monitor round trip is paid, and only when the
-client has no map. The Objecter has no narrower "first map" wait. There is no timeout
-inside neorados: the wait ends when the monitor answers, as for `lookup_pool_`.
-
-Deferral needs no neorados-specific form: the completion token simply fires later. The
-Objecter's deferral queue, quiet-time computation and the normalised outcomes are shared, so
-neorados adds only the types above, their conversion to the Objecter's descriptor and
-handler, and the completion-side result checks (inline without sink, short pull). Its
-`rdma_token` conversion is the neorados counterpart of the librados `rdma_result.h`
-(`copy_rdma_result`) code.
-
-**Removed from the API design:** `IoCtx::pool_rdma_delivery_lease()/_drain()`,
-`RADOS::pool_rdma_delivery_lease()/_drain()` and the two C functions. They stay in
-`RadosClient` as internal helpers if the Objecter needs them.
+Deferral needs no neorados-specific form: the completion token simply fires later. The Objecter's deferral queue, quiet-time computation and normalised outcomes are shared across all client interfaces.
 
 **Library behaviour changes:**
 
@@ -783,16 +768,19 @@ handler, and the completion-side result checks (inline without sink, short pull)
 
 #### 3.1 Components
 
-| Component | Responsibility |
-|---|---|
-| Quiet-time computation (Objecter `handle_osd_op_reply`, `op_cancel`, timeout) | Per op, from the case table in 3.2; does nothing unless the op carries a descriptor |
-| Deferral queue and timer | One min-heap keyed by `quiet_at`, one Objecter timer event for the earliest; holds deferred completions and release references |
-| `rdma_quiet_t` | Reference-counted release object; its destructor runs the caller's `on_quiet` (unless disarmed during shutdown) |
-| `SplitOp` | Each sub-op computes its own `quiet_at`; the parent op completes after all of them (default), or the parent holds one reference per sub-op (early) |
-| `rdma_advice()` | Token kind is in the process's `oob::read_transports()`; `require_osd_release >= umbrella` (waits for the first `OSDMap` if there is none: blocking in librados, async in neorados). There is no landing tracker (R12). No longer refuses for `rados_osd_op_timeout` |
-| Clock-offset tracker (per OSD session, in `Objecter`) | Holds the lower and upper bound on the OSD's clock offset from the last used `MOSDClockPing` reply; supplies the send stamp; says when a session is unsynced (3.8) |
-| `rdma_crc_fold` / `rdma_result_t::crc64()` | Moves `delivered_crcs()` and `crc_fold` from RGW; uses `crc64nvme_combine` and `fold_*_ranges` in `common/` |
-| Result normaliser | Applies the inline and short-pull rules in the librados wrappers (C++/C) and neorados completion |
+| Component | Responsibility | Lives in |
+|---|---|---|
+| Timing calculation (`timing_t`, `timing_from`) | Derives `L`, `Dr`, `Tol`, `A`, `D` and `rdma_bounds` from `OSDMap` (3.11) | Client part (`src/rdma/lease/client/`) |
+| Quiet-time computation (`quiet_at_for`, `max_quiet`) | Pure function implementing the case table in 3.2; returns `mono_time` | Client part (`src/rdma/lease/client/`) |
+| Release tracking (`quiet_t`, `hold_until`) | Shared refcounted release object and caller-supplied `scheduler` interface | Client part (`src/rdma/lease/client/`) |
+| Clock synchronization (`clock_sync`) | Calibration state machine (NTP-style ping processing, drift aging, validity) (3.8) | Client part (`src/rdma/lease/client/`) |
+| Advice logic (`rdma_advice`) | Evaluates transport support and `require_osd_release` | Client part (`src/rdma/lease/client/`) |
+| Receiver lease rules (`lease_origin`, `request_bounds`) | Calculates lease origin and caps transfer budget at drain `Dr` (3.7, 3.9) | OSD part (`src/rdma/lease/osd/`) |
+| Peer clock translation (`peer_clock_source`, `stamp_for_peer`) | Translates client send stamps for peer shards (Kind 1) and optional own stamps (Kind 2) (3.13) | OSD part (`src/rdma/lease/osd/`) |
+| Deferral queue and timer | Min-heap keyed by `quiet_at`, Objecter timer event; holds deferred completions and `quiet_t` references | Objecter wrapper (`osdc/Objecter`) |
+| `SplitOp` | Each sub-op computes `quiet_at`; parent aggregates with `max_quiet()` | Objecter wrapper (`osdc/Objecter`) |
+| `rdma_crc_fold` / `crc_fold` | Shared CRC-64 / CRC-32c range fold utility | `src/rdma/rdma_crc_fold.{h,cc}` (`rdma_client`) |
+| Result normaliser | Applies inline without sink (`-EOPNOTSUPP`) and short pull (`-EIO`) checks in librados/neorados | librados / neorados wrappers |
 
 #### 3.2 The quiet rule and why it is correct
 
@@ -817,16 +805,14 @@ In default mode the completion is delivered no earlier than `quiet_at`. In early
 op's reference on the release object is dropped no earlier than `quiet_at`, and `QUIET` is
 set only when `quiet_at` has already passed.
 
-**Rule.** The Objecter keeps one time point per op, `rdma_quiet_until`, which only grows.
-Every attempt that went out with descriptors raises it once, according to how that attempt
-ended. `quiet_at = max(now, rdma_quiet_until)`.
+**Rule.** The client part implements this case table in `ceph::rdma::lease::quiet_at_for(timing, outcome, s, p)`. The Objecter keeps one time point per op, `rdma_quiet_until`, which only grows (`max_quiet`). Every attempt that went out with descriptors raises it once, according to how that attempt ended. `quiet_at = max(now, rdma_quiet_until)`. RGW staging uses `quiet_at_from_backend(completion)` which produces a `mono_time` on the same clock.
 
 | How attempt `k` ended | Raises `rdma_quiet_until` to | Why it holds |
 |---|---|---|
 | Not sent with descriptors (withheld, calibration missing (3.8), or the op failed before send: `deliver_rdma_unsent`) | nothing | Nothing could write the window |
 | Reply, every descriptor-bearing op `DECLINED` or `LANDED` | nothing | `DECLINED`: no transfer started. `LANDED`: all bytes were in the window before the reply |
 | Reply to a pull | nothing | A pull only reads the client window and the OSD has finished its reads before it replies. Its results carry neither `LANDED` nor `DECLINED`, so it is not judged by the next row |
-| Reply, some read op neither (cut off after writes went out, or no result flags) | `min(p_k + D, s_k + A)` | Two bounds hold, so the earlier is taken. `s_k + A`: the OSD's own deadline, counted from the lease origin (3.7). `p_k + D`: the OSD sends its reply only after its pushes are over, so no write starts after it and only what is already in the fabric remains. This needs the OSD to cap each write's budget at the drain (3.9, 3.12); without that change the row is `s_k + A` |
+| Reply, some read op neither (cut off after writes went out, or no result flags) | `min(p_k + D, s_k + A)` | Two bounds hold, so the earlier is taken. `s_k + A`: the OSD's own deadline, counted from the lease origin (3.7). `p_k + D`: the OSD sends its reply only after its pushes are over, so no write starts after it and only what is already in the fabric remains. This needs the OSD to cap each write's budget at the drain (3.9, 3.12); without that change the row is `s_k + A`. For forwarded client tokens (Kind 1, EC direct reads), the primary replies only after every forwarded shard has replied; forwarded tokens are never used with `fast_read` |
 | No reply: superseded by a resend, timed out, or cancelled | `s_k + A` | The OSD may have received the attempt at any time, or never. Its lease counts from `s_k` whenever it was received (3.7), so every write of it lands or is cut off by `s_k + A` |
 
 Consequences:
@@ -1063,7 +1049,7 @@ Properties:
 - **Per attempt.** Every attempt is built with its own stamp, so a resend has a fresh
   lease origin and the earlier attempt keeps its own. `FLAG_PRIOR_SETTLED` is unchanged.
 
-**Wire change.** `delivery_t` (`common/rdma_token.h`) gains `int64_t send_stamp`, the same
+**Wire change.** `rdma_delivery_t` (`src/rdma/rdma_token.h`) gains `int64_t send_stamp`, the same
 value in every descriptor of an attempt, `0` meaning absent. `ENCODE_START(2, 1, ...)`: an
 OSD that decodes version 1 skips the field, and a version 1 descriptor decodes as `0`
 (count from receipt). `MOSDOp::HEAD_VERSION` is unchanged. No flag bit is used, because an
@@ -1152,7 +1138,7 @@ frequency variation and time daemon slewing.
   to keep background ping overhead negligible.
 
 This 50 ppm accuracy is a code constant, rather than a user configuration option. It is one of
-four constants in `common/rdma_token.h` that fix the clock arithmetic of this section. The first
+four constants in `src/rdma/lease/client/rdma_timing.h` (and `src/rdma/rdma_token.h`) that fix the clock arithmetic of this section. The first
 two are numeric. The other two are calculated from them, so they cannot drift out of step with
 the assumptions they come from:
 
@@ -1520,7 +1506,8 @@ The epoch that first publishes them is not a change: no descriptor can be in fli
   could stall for 12s, non-RDMA I/O will still stall for several seconds due to all the
   peering and resends.
 - **API Simplification:** Public pool accessors `pool_rdma_delivery_lease()` and `pool_rdma_delivery_drain()`
-  are completely eliminated from `librados` C/C++ and `neorados` APIs.
+  are eliminated from `librados` C/C++ and `neorados` APIs. One read-only call, `get_rdma_timing()`,
+  gives a caller outside the Objecter the three cluster values (`librados-rdma-api-design.md` 3.6.9).
 
 #### 3.12 Changes to the prototype code
 
@@ -1542,11 +1529,11 @@ issues 1, 2, 3, and 4 require, with the reason for each.
 | Where | Change | Why |
 |---|---|---|
 | `osd/osd_ofi.cc`: `OSDOfi::init()` (line 230), `osd/OSD.cc` (4364-4374) | Fail `init()` with `-EOPNOTSUPP` when `ep->delivery_complete()` is false, in place of the "does not promise delivery-complete writes" warning. `OSD.cc` already logs "libfabric delivery disabled on this osd" and does not register the executor | R12: an OSD reports `LANDED` only for writes it knows are in the window, so no client has to learn which OSDs do. The cuobj executor already reports it (`osd_cuobj.h:90`) |
-| `common/rdma_token.h`: `delivery_t` | Add `int64_t send_stamp`; `ENCODE_START(2, 1, ...)`; update `dump()`, `generate_test_instances()` and the comment at lines 146-160, 209-210 | Carries the lease origin to the OSD (3.7). Version 1 peers stay compatible |
-| `osd/oob_xfer.{h,cc}` | Add `lease_origin(received, send_stamp)` = `min(received, send_stamp)` (`received` if the stamp is 0). Pass its result as the first argument of `make_bounds()`. Update the comments on `bounds_t` and `make_bounds()` | One place for the rule, so the read push, the pull and any later user cannot disagree. `make_bounds()` keeps its shape, so its tests only change their input |
-| `osd/PrimaryLogPG.cc:9943` (`oob_read_declined`), `osd/oob_pull.cc:450` (`pull_payloads`) | Compute the origin from `ctx->op->get_mono_recv_stamp()` and the request's descriptors (`m->get_rdma_deliveries()`) and pass it | These are the two places where a client's lease is counted. `ECBackend.cc:878` (the EC gather) is the OSD-to-OSD case and changes in 3.13 |
+| `src/rdma/rdma_token.h`: `rdma_delivery_t` | Add `int64_t send_stamp`; `ENCODE_START(2, 1, ...)`; update `dump()`, `generate_test_instances()` | Carries the lease origin to the OSD (3.7). Version 1 peers stay compatible |
+| `src/rdma/lease/osd/rdma_lease_osd.{h,cc}` | Add `lease_origin(received, send_stamp)` = `min(received, send_stamp)` (`received` if the stamp is 0) and `request_bounds()`. Update `make_bounds()` | One place for the rule, so the read push, the pull and any later user cannot disagree. `make_bounds()` keeps its shape |
+| `osd/PrimaryLogPG.cc:9943` (`oob_read_declined`), `osd/oob_pull.cc:450` (`pull_payloads`) | Compute the origin from `ctx->op->get_mono_recv_stamp()` and the request's descriptors (`m->get_rdma_deliveries()`) and pass it | These are the two places where a client's lease is counted. `ECBackend.cc` (the EC gather) is the OSD-to-OSD case and changes in 3.13 |
 | `osd/PrimaryLogPG.cc`, `osd/oob_xfer.{h,cc}`, `osd/oob_pull.cc` | Obtain `lease`, `drain`, and `cutoff_late_tolerance` from the PG's own map (`get_osdmap()`, under the PG lock) at the time the message is accepted, instead of `pg_pool_t` or local OSD config. Never from the OSD's newest map | Ensures OSDs use authoritative cluster-wide bounds matching what MON published and clients read; the PG's map is the one the accept-or-drop checks of 3.11 were made against |
-| `osd/oob_xfer.{h,cc}`: `bounds_t`, `budget_left()` | Add the drain to `bounds_t`; `budget_left()` returns `min(land_by - now, drain)` | Makes "a posted write lands or is cut off within `Dr` of being posted" true, which is the premise of `p + D` (3.9) |
+| `src/rdma/rdma_types.h`: `rdma_bounds`, `budget_left()` | Add the drain to `rdma_bounds`; `budget_left()` returns `min(land_by - now, drain)` | Makes "a posted write lands or is cut off within `Dr` of being posted" true, which is the premise of `p + D` (3.9) |
 | `osd/OSD.{h,cc}`: `ms_can_fast_dispatch()`, `ms_fast_dispatch()` | Handle `MOSDClockPing::PING`: stamp `o1` at dispatch, `o2` just before `send_message()`, reply with `c1` echoed. No PG, no state | One round trip gives both bounds (3.8). Fast dispatch keeps it off the PG queues, which would only widen the interval |
 | `messages/MOSDClockPing.h`, `msg/Message.{h,cc}` | New message and type number; add it to the OSD's and the Objecter's dispatch lists | The OSD heartbeat messengers are not available to clients (3.8) |
 | `osd/osd_types.h` (`RDMA_DELIVERY_LEASE`, `RDMA_DELIVERY_DRAIN`), `common/options/osd.yaml.in` (`osd_oob_cutoff_late_tolerance`, and the descriptions at lines 1935 and 1969) | Reword "from receipt" to "from the lease origin: the client's send stamp, or receipt if earlier" | The documented contract is what clients and operators plan against |
@@ -1555,228 +1542,82 @@ issues 1, 2, 3, and 4 require, with the reason for each.
 
 | Where | Change | Why |
 |---|---|---|
-| `osdc/Objecter.{h,cc}`: `OSDMap` handling | Read `L`, `Dr`, `Tol` from the current map when an attempt is stamped, and keep them on the `Op` for that attempt (with `rdma_attempt_stamp`). No previous-map state and no timer. A map with `last_force_op_resend = E` already resends the op through `_calc_target()` | Dynamically calculates fence from actual cluster values; the force-resend of 3.11 makes the old values unnecessary once an attempt ends |
-| `osdc/Objecter.h`: `OSDSession` | Add the clock-sample state (the lower and upper bound and the client send time `c1` of the ping that gave them, last ping sent, ping in flight), reset in `_reopen_session()` | The calibration is per OSD session (3.8) |
-| `osdc/Objecter.{h,cc}`: `tick()`, `_get_session()`, `ms_can_fast_dispatch()`, `ms_fast_dispatch2()` | Send the ping on session open (and at once after a connection reset); in `tick()` send it when the sample's age is `>= 199 x lease - objecter_tick_interval`, or, after a reply of width `>= lease`, when `>= lease - objecter_tick_interval` has passed since the last ping; drop a sample older than `200 x lease`; handle reply (use when width `< lease`, run the consistency check, replace the sample), count and log | Derives ping frequency from lease duration to minimize background message overhead while keeping drift bounded (3.8) |
+| `osdc/Objecter.{h,cc}`: `OSDMap` handling | Read `L`, `Dr`, `Tol` from current map when an attempt is stamped via `timing_from(osdmap)`, and keep them on `Op` for that attempt (with `rdma_attempt_stamp`). No previous-map state and no timer. A map with `last_force_op_resend = E` already resends the op through `_calc_target()` | Dynamically calculates fence from actual cluster values; the force-resend of 3.11 makes old values unnecessary once an attempt ends |
+| `osdc/Objecter.h`: `OSDSession` | Add clock-sample state (`clock_sync` state machine), reset in `_reopen_session()` | The calibration is per OSD session (3.8) |
+| `osdc/Objecter.{h,cc}`: `tick()`, `_get_session()`, `ms_can_fast_dispatch()`, `ms_fast_dispatch2()` | Send ping on session open (and at once after connection reset); in `tick()` send when sample age is `>= 199 x lease - objecter_tick_interval`, or, after a reply of width `>= lease`, when `>= lease - objecter_tick_interval` has passed; drop sample older than `200 x lease`; handle reply (use when width `< lease`, run consistency check, replace sample), count and log | Derives ping frequency from lease duration to minimize background message overhead while keeping drift bounded (3.8) |
 | `osdc/Objecter.h`: `Op` | Add `rdma_attempt_stamp` (client `mono_clock` reading, one per attempt), `rdma_attempt_accounted`, `rdma_quiet_until`. `rdma_attempt_unsettled`, `rdma_history_unsettled`, `rdma_retry_settled` stay | These decide `FLAG_PRIOR_SETTLED` on the wire and the `RESENT` result flag. Timing no longer reads them |
-| `Objecter::_prepare_osd_op()` / `stamp_rdma_attempt()` (`Objecter.cc:3837`, `4332`) | Take the stamp from `ceph::mono_clock`, not `Op::stamp`. Write `send_stamp = s + lb(s)` into every descriptor of the attempt. When the session is unsynced, set `send = false` (withhold). When a new attempt supersedes one whose reply was not accounted, add that attempt's `s_k + A` to `rdma_quiet_until` | `Op::stamp` is a `coarse_mono_clock` reading that is overwritten on each send, and has the wrong resolution and clock for the calibration. This is the point where "an attempt that never got a reply" becomes known |
-| `Objecter::handle_osd_op_reply()` (`Objecter.cc:4135`) | Next to the existing settled check, account the reply: nothing if every descriptor-bearing op is `DECLINED` or `LANDED`, else raise `rdma_quiet_until` to `min(p + D, s_k + A)` (3.2) | Replaces the flat fence by the per-attempt dynamic bound of 3.9 and 3.11 |
-| `Objecter::op_cancel()`, the op timeout (`_maybe_arm_op_timeout()`), `_op_cancel()` | When an attempt is in flight without a reply, raise `rdma_quiet_until` to `s_k + A` before completing; do not disable RDMA when `rados_osd_op_timeout > 0` | An abandoned op's wait now depends on the send time and safely supports RDMA with op timeouts (3.10, Issue 3) |
-| `SplitOp` (`Objecter.cc:2536-2556`) | Child ops keep their own `rdma_quiet_until`; the parent takes the maximum, across a split that ends in `-EAGAIN` and its retry | The sub-reads are separate attempts to separate OSDs |
-| `Objecter::_check_op_pull_refused()` / `_rdma_pull_error()` | Also refuse a pull (`-EOPNOTSUPP`) when its session is unsynced | A pull has no inline fallback inside the OSD, so the caller must be told before the send |
-| `Objecter::deliver_rdma_oob_result()` | Unchanged for flags (`RESENT` stays); `NO_REPLY` as in the interface section | Callers that look at flags keep working |
-| `rdma_advice()` (new in this design) | No `OP_TIMEOUT_SET` reason; `rados_osd_op_timeout` is not a refusal | The timeout is now safe (3.10, Issue 3). The prototype's refusal is RGW's `rados_op_timeout_set()` (RGW row below) |
-| `librados` / `neorados` APIs | Delete `pool_rdma_delivery_lease()` and `pool_rdma_delivery_drain()` | Parameters are in OSDMap and internal to the library (3.11, Issue 4) |
+| `Objecter::_prepare_osd_op()` / `stamp_rdma_attempt()` (`Objecter.cc:3837`, `4332`) | Take stamp from `ceph::mono_clock`, not `Op::stamp`. Write `send_stamp = s + lb(s)` into every descriptor of the attempt. When session is unsynced, set `send = false` (withhold). When a new attempt supersedes one whose reply was not accounted, add that attempt's `s_k + A` to `rdma_quiet_until` | `Op::stamp` is a `coarse_mono_clock` reading that is overwritten on each send, and has the wrong resolution and clock for calibration |
+| `Objecter::handle_osd_op_reply()` (`Objecter.cc:4135`) | Next to existing settled check, account reply: nothing if every descriptor-bearing op is `DECLINED` or `LANDED`, else raise `rdma_quiet_until` to `min(p + D, s_k + A)` via `quiet_at_for()` (3.2) | Replaces flat fence by per-attempt dynamic bound of 3.9 and 3.11 |
+| `Objecter::op_cancel()`, op timeout (`_maybe_arm_op_timeout()`), `_op_cancel()` | When an attempt is in flight without reply, raise `rdma_quiet_until` to `s_k + A` before completing; do not disable RDMA when `rados_osd_op_timeout > 0` | An abandoned op's wait now depends on send time and safely supports RDMA with op timeouts (3.10, Issue 3) |
+| `SplitOp` (`Objecter.cc:2536-2556`) | Child ops keep their own `rdma_quiet_until`; parent takes maximum via `max_quiet()`, across a split that ends in `-EAGAIN` and its retry | The sub-reads are separate attempts to separate OSDs |
+| `Objecter::_check_op_pull_refused()` / `_rdma_pull_error()` | Also refuse a pull (`-EOPNOTSUPP`) when session is unsynced | A pull has no inline fallback inside the OSD, so caller must be told before send |
+| `Objecter::deliver_rdma_oob_result()` | Unchanged for flags (`RESENT` stays); `NO_REPLY` as in interface section | Callers that look at flags keep working |
+| `rdma_advice()` (new in this design) | No `OP_TIMEOUT_SET` reason; `rados_osd_op_timeout` is not a refusal | The timeout is now safe (3.10, Issue 3) |
+| `librados` / `neorados` APIs | Delete `pool_rdma_delivery_lease()` and `pool_rdma_delivery_drain()`; add `Rados::get_rdma_timing()` and C/neorados counterparts (`librados-rdma-api-design.md` 3.6.9) | Parameters are in OSDMap, and Objecter reads them itself; RGW staged transfer reads them via `timing_from()` (3.11, Issue 4) |
 
 **RGW**
 
 | Where | Change | Why |
 |---|---|---|
 | `rgw_rdma_fence.h`, `rados_op_timeout_set()` and its three call sites | Delete, as already planned (Appendix A). The op-timeout refusals go with them | The library now owns the fence and the timeout case (3.10) |
+| `rgw_op.cc` (`RGWGetObj::rdma_write_staged()`) | After a failed push of a **staged** GET, schedule hold via `hold_until(scheduler, quiet_at, quiet_obj)` using `quiet_at_from_backend(completion)` before data goes in-band or request fails; a push that did not fail needs no hold | Uses the common hold API (`src/rdma/lease/client/rdma_quiet.h`) shared with Objecter. `quiet_at` is a local `mono_clock` time that backend computes (`rdma-component-design.md` 3.5.8) |
+| RGW's bounds for a staged transfer | Pass `timing.bounds_from(now)` as `rdma_bounds` to `RDMAExecutor::rdma_push()` / `rdma_pull()`. No new RGW option | The same cluster values bound OSD and RGW transfers (3.11). RGW reads them with `Rados::get_rdma_timing()` / `timing_from()` |
 
 **OSD to OSD** (3.13)
 
 | Where | Change | Why |
 |---|---|---|
-| `osd/PeeringState.h`: `HeartbeatStamps` | Add `lb_time` (the sender's `mnow` when the held lower bound was taken) and `sample_up_from` (the peer's `up_from` in the message that gave it) next to `peer_clock_delta_lb/ub`. `got_ping()` and `got_ping_reply()` set both; add `get_send_offset(mnow, osdmap_up_from, lease, *lb)` that returns the lower bound aged by 50 ppm, or nothing when there is no sample, it is older than `osd_heartbeat_grace`, its width is `lease` or more, or `sample_up_from < osdmap_up_from` | A sample has no age and does not know which incarnation of the peer it came from, because `OSDService::hb_stamps` entries live as long as the process (3.13, "Heartbeat stamps as the calibration") |
+| `src/rdma/lease/osd/rdma_peer_clock.h`, `rdma_peer_stamp.{h,cc}` | `peer_clock_source` interface implemented over `HeartbeatStamps`; `stamp_for_peer()` translates stamps | Kind 1 forwarded client stamp translation; optional Kind 2 descriptor stamping (3.13) |
+| `osd/PeeringState.h`: `HeartbeatStamps` | Add `lb_time` and `sample_up_from` next to `peer_clock_delta_lb/ub`. `got_ping()` and `got_ping_reply()` set both; `send_offset()` returns lower bound aged by 50 ppm, or `nullopt` when absent, older than `osd_heartbeat_grace`, width `>= lease`, or `sample_up_from < osdmap_up_from` | Heartbeat samples aged and guarded by incarnation (3.13) |
 | `osd/OSD.cc`: `handle_osd_ping()` | Pass `m->up_from` to `got_ping_reply()` (it already reaches `got_ping()`) | The reply path has no guard today |
-| `osd/ECMsgTypes.{h,cc}`, `messages/MOSDECSubOpRead.h` | `ECSubRead` carries `send_stamp` with the push token (in the standardized `rdma_delivery_t` of `message-rdma-design.md` it is the `delivery_t` v2 field of 3.7) | Carries the lease origin to the shard (3.13) |
-| `osd/ECBackend.cc:849` (`prepare_sub_read_push`) | Compute `origin = lease_origin(received, startup_time + send_stamp)` and pass it to `make_bounds()` in place of `received`; take `lease` and `drain` from the PG's map (3.11) | The receiving side of 3.7 for the gather |
-| `osd/ECCommon.cc:581-628`, `osd/ReplicatedBackend.cc:549`, `:2202`, `:2239`, `osd/ECCommon.cc:1564`, `:1580` | Capture `L`, `Dr`, `Tol` and `map_epoch` from the PG's map when a descriptor-bearing message is built, and use them for that message's `quiet_at`. No change to `min_epoch`: it is already `same_interval_since` or `last_peering_reset`, which the interval change of 3.11 raises to `E` | The sender's half of the argument in 3.11 |
-| `osd/ECCommon.cc:581-612` (`do_read_op`) | Take the send stamp `s = mnow + lb(shard)` for each lent window; lend no window to a shard for which `get_send_offset()` gives nothing. Store `s` with the window | The lender's half of 3.7 for the gather |
-| `osd/ECCommon.h`: `gather_windows_t` | Replace `quarantine_ms` by a per-window send stamp and an outcome at release (`clean`, `answered`, `abandoned`). `release()` and the destructor compute the remaining wait from `quiet_at` (3.13) and pass it to `OSDOobExecutor::release_window(id, ms)`. Remove the `min(L + Dr)` quarantine from `do_read_op()` | The quarantine becomes the per-window `quiet_at` of 3.2, and gets the tolerance it lacks today. `release_window()` and both executors are unchanged |
-| `osd/ECBackend.cc:977-1046` (`handle_sub_read_reply`) | Pass the outcome of each branch to `release()`: matching push, declined push and a read of zero bytes are `clean`; an inline reply after an attempted push, a CRC mismatch and an overrun are `answered`; a window still held when the `ReadOp` is destroyed is `abandoned` | Maps the flags of 3.2 onto the existing branches |
-| `osd/ReplicatedBackend.cc`, `osd/ECCommon.cc` (`MOSDRepOp`, `ECSubWrite`, `MOSDPGPush` senders) | When these carry descriptors (`message-rdma-design.md`): stamp each peer's descriptor with `s_i + lb(peer_i)`, and keep the staging memory until `quiet_at = max_i(quiet_i)`, with `quiet_i` as in 3.13. Send no descriptor to a peer without a usable sample | The sender's fence for the pull direction |
-| `osd/PeeringState.cc`, `osd/OSD.cc` | No change to which OSDs are pinged (3.13, "Which OSDs are pinged"). Optional: wake `heartbeat_cond` in `_add_heartbeat_peer()` | The set already covers every peer a descriptor goes to or comes from; the wake only shortens the time to the first sample |
+| `osd/ECMsgTypes.{h,cc}`, `messages/MOSDECSubOpRead.h` | `ECSubRead` carries `send_stamp` with push token in `rdma_delivery_t` | Carries forwarded client lease origin to shard (3.13, Kind 1) |
+| `osd/ECBackend.cc` (`prepare_sub_read_push`) | Compute `origin = lease_origin(received, startup_time + send_stamp)` and pass to `make_bounds()` in place of `received`; take `lease` and `drain` from PG's map (3.11) | Shard honours lease for forwarded client window (Kind 1) |
+| `osd/ECBackend.cc:977-1046` (`handle_sub_read_reply`), `ReplicatedBackend`, `ECCommon` | For Kind 2 (OSD-owned Arena buffers: EC gather, `ECSubWrite`, `MOSDRepOp`, `MOSDPGPush`): call `buffer_rdma_complete(b, outcome)`. Success or `-EOPNOTSUPP` is `CLEAN`; error reply, CRC mismatch, cancel or abandon is `FAILED`. Delete `gather_windows_t` and `release_window()` | Initiator reports outcome to Arena; Arena re-keys marked region on failure (3.13, Kind 2) |
+| `osd/PeeringState.cc`, `osd/OSD.cc` | No change to which OSDs are pinged. Optional: wake `heartbeat_cond` in `_add_heartbeat_peer()` | Set already covers all peers |
 
-**Tests** (details in section 4): `test_oob_xfer.cc` (`make_bounds`, the new origin and
-the budget cap), `test_oob_read_delivery.cc:1296,1536`, `test_oob_pull.cc` (late stamp
-declines or fails with `-EOPNOTSUPP`), `test_osd_*` for `MOSDClockPing`,
-`test_rdma_delivery.cc` (case table of 3.2), `test_ec_gather.cc` and a `HeartbeatStamps`
-test (3.13), and new tests for the calibration of 3.8.
+**Tests** (details in section 4): `test_oob_xfer.cc` (`make_bounds`, new origin and budget cap), `test_oob_read_delivery.cc`, `test_oob_pull.cc` (late stamp declines or fails with `-EOPNOTSUPP`), `test_osd_*` for `MOSDClockPing`, `test_rdma_delivery.cc` (case table of 3.2), `HeartbeatStamps` unit tests, and Arena re-key on failed Kind 2 transfers.
 
 #### 3.13 OSD-to-OSD lease and fence
 
-This section applies the concepts of 3.2, 3.7, 3.8 and 3.9 to the messages between OSDs
-that carry, or will carry, a memory window: the EC gather (`ECSubRead` with a push
-token, in the code today), and `ECSubWrite`, `MOSDRepOp` and `MOSDPGPush` (in
-`message-rdma-design.md`). The implementation differs. The concepts do not.
+OSD-to-OSD messages that carry memory windows operate under the three-kind token model (Section 1.3):
 
-**What the OSDs do today, and why it is not enough.** For the EC gather the primary lends
-each shard a window of its own memory and the shard writes into it. The shard counts its
-lease from the sub-read's receipt (`ECBackend.cc:878`), and the primary keeps a window it
-could not account for out of use for `L + Dr` from the moment it releases it
-(`ECCommon.cc:581-593`, `ECCommon.h:334-351`). That has the three defects the client
-prototype had:
+1. **Kind 1: Forwarded client token (EC direct read).**
+   - The primary forwards the client's token to the shards via `MOSDECSubOpRead` ([MSG flow 2](doc/dev/osd_internals/rdma/message-rdma-design.md:155)).
+   - The client's `send_stamp` is a reading of the primary's clock. The primary converts it to its `mnow` (`mono_clock::now() - startup_time`) and translates it for each shard via `stamp_for_peer(peer_clock_source, shard, stamp_in_my_mnow)`.
+   - The shard counts its lease from `origin = lease_origin(received, startup_time + send_stamp)`.
+   - The **client** fences failed transfers (via Objecter, 3.2). The primary does not fence.
+   - **Primary reply rule:** For forwarded tokens, the primary sends its reply to the client only after every forwarded shard has replied; forwarded tokens are never used with `fast_read`.
 
-1. *A late sub-read is dangerous.* A sub-read held up in the network or in the shard's
-   queue is received after the primary released the window and its quarantine ran out. The
-   shard starts a new lease and writes into a window that may belong to another gather.
-   This is the osd.X example of 3.7.
-2. *The wait is counted from the wrong instant.* `L + Dr` counts from the release, not from
-   the send, so it is both longer than needed after a quick reply and meaningless for an
-   attempt that was sent long before the release.
-3. *The tolerance is missing.* A libfabric cut-off can end up to
-   `osd_oob_cutoff_late_tolerance` after `land_by`. For a gather with no reply (cancelled, or
-   restarted by an interval change) 3.9 requires `L + Dr + Tol`, and the quarantine is
-   `L + Dr` only (`delivery_window()`, `oob_xfer.h:110`).
+2. **Kind 2: OSD-owned Arena buffer (`ECSubRead` gather, `ECSubWrite`, `MOSDRepOp`, `MOSDPGPush`).**
+   - An OSD allocates a buffer in its Arena and obtains an RDMA token via `buffer_token(b, ofs, len)`, making the buffer remote.
+   - The descriptor is sent to peer OSDs (optionally stamped via `stamp_for_peer()`).
+   - The receiver honours the lease (`origin = lease_origin(received, send_stamp)`).
+   - The initiating OSD fences failed transfers not with a timer hold, but via **Arena region re-keying**. When the transfer completes, the initiator calls `buffer_rdma_complete(b, outcome)` exactly once:
+     - `CLEAN`: Clean reply (`LANDED`, matching push, declined push, zero bytes read), pull success, or `-EOPNOTSUPP`.
+     - `FAILED`: Error reply, CRC/length mismatch, inline after push attempt, op cancelled, interval change, or peer failure.
+   - A `FAILED` outcome marks the region. The Arena worker thread re-keys the region (`rekey_region()`) once all in-flight buffers in that region complete (`quiesced()`), after which the memory is safe for reuse.
+   - For pull-direction staging over a RUDI transport where late duplicate reads can occur, `needs_rekey()` is true and `CLEAN` pull completions are also marked.
+   - `gather_windows_t`, `release_window()`, and per-peer `quiet_at` deferral tables are removed.
 
-**The same concepts.**
+3. **Kind 3: OSD as Objecter Client (copy-get / copy-from).**
+   - See Section 3.14.
 
-| Concept | Client to OSD | OSD to OSD |
-|---|---|---|
-| Who fences | The client, for its window | The *sender of the descriptor*: the primary for a gather window, for the staging memory a replica, shard or recovery target reads, and the pull-response source for its push memory |
-| Lease origin | `origin = min(received, send_stamp)` (3.7) | The same, in `prepare_sub_read_push()` and in the receiver of a descriptor-bearing write or push |
-| Clock calibration | `MOSDClockPing`, four timestamps, per session (3.8) | The OSD heartbeat, `HeartbeatStamps`, per peer (below) |
-| Stamp | `s + lb(s)`, a reading of the OSD's clock | `mnow + lb(peer)`, a reading of the peer's `mnow` |
-| Fence | `quiet_at` from the table of 3.2 | The same table, per peer, and per window |
-| Parameters | `L`, `Dr`, `Tol` from the `OSDMap` (3.11), captured per attempt | The same, from the PG's map, captured per message. A change is an interval change, so sender and receiver always agree (3.11) |
-| Unsynced peer | Descriptors withheld (3.8) | The same: the data goes inline |
+**Heartbeat stamps as the calibration.** For Kind 1 forwarded client stamps (and optional Kind 2 descriptor stamps), `HeartbeatStamps` in `PeeringState.h` provides lower and upper bounds on `peer mnow - local mnow`. Five rules ensure soundness:
+1. *Clock frame:* Bounds are on `mnow = mono_clock::now() - startup_time`. The wire carries the stamp in the receiver's `mnow`, and the receiver adds its `startup_time`.
+2. *Age:* Samples are aged by 50 ppm (`RDMA_CLOCK_ACCURACY_PPM`). Samples older than `osd_heartbeat_grace` (20 s) are rejected.
+3. *Incarnation:* `sample_up_from` must satisfy `sample_up_from >= osdmap->get_up_from(peer)`.
+4. *Width:* Samples with `ub - lb >= L` (lease duration from PG map) are rejected.
+5. *Consistency:* Intervals must overlap aged previous samples; non-overlapping samples reset the peer state.
 
-**Heartbeat stamps as the calibration.** The OSDs already measure what 3.8 builds for
-clients, and `PeeringState::proc_lease` already relies on it. `HeartbeatStamps`
-(`PeeringState.h:124`) holds, per peer, `peer_clock_delta_lb` and `peer_clock_delta_ub`: a
-lower and upper bound on `peer mnow - local mnow`. Both ends take a sample on every ping:
-the pinger in `got_ping_reply()`, the pinged OSD in `got_ping()`. So an OSD that
-sends a descriptor to a peer has a lower bound for it whenever pings flow in either
-direction. It is exactly the `lb` of 3.7: the stamp `s + lb` is a reading of the peer's
-clock that cannot be later than the real send. This needs five changes to the class:
+**Crimson note:** Crimson implements `peer_clock_source`. Until Crimson fully implements the OSD read lease, it returns "no sample", causing descriptors to be withheld and payloads delivered inline for Kind 1 messages.
 
-1. *Clock frame.* The bounds are on `mnow = mono_clock::now() - startup_time`, not on the raw
-   clock `make_bounds()` uses. The wire carries the stamp as a value of the *receiver's*
-   `mnow`, and the receiver adds its own `startup_time`:
-   `origin = min(received, startup_time + send_stamp)`.
-2. *Age.* A sample has no time. Add `lb_time`, and age the bound by 50 ppm
-   (`RDMA_CLOCK_ACCURACY_PPM`, 3.8): `lb(c) = lb0 - ρ_decay·(c - lb_time)`. A sample older
-   than `osd_heartbeat_grace` (20 s by default, far inside the `200 × L` validity limit of
-   3.8, which is 200 s at the 1 s minimum lease) is treated as absent. A healthy peer is
-   pinged every 0.5 to 6 s by default, so at 50 ppm the aging is under 1 ms and the 3.8
-   ping schedule (`199 × L`) is not needed here.
-   `OSDService::hb_stamps` entries are never erased, so a peer that leaves the heartbeat set
-   keeps its last sample; the age check is what stops it being used.
-3. *Incarnation.* A restarted peer has a later `startup_time`, so the true offset is lower
-   than a sample from before the restart: that old `lb` is too high, which is the unsafe
-   direction (3.8, session lifecycle). `got_ping()` already tracks `up_from` and
-   `MOSDPing` carries it in replies, but `got_ping_reply()` ignores it. Store the
-   `up_from` of each sample (`sample_up_from`) and accept a sample only if
-   `sample_up_from >= osdmap->get_up_from(peer)`. The old instance's `up_epoch` is below the
-   `up_from` the map gives the new one, and the new instance's is not.
-4. *Width.* `peer_clock_delta_ub` arrives with the second exchange. A sample whose
-   `ub - lb` is `L` or more, or has no `ub`, is not used, with `L` the lease of the map the
-   message is built from (3.11), the same rule as the client's ping reply (3.8). There is no
-   separate OSD width option. The width only costs availability; the lower bound is safe
-   alone, as in 3.7.
-5. *Consistency.* The check of 3.8 applies: a new sample whose interval does not overlap
-   the aged held one drops both, logs at level 1 and makes the peer unsynced until the next
-   sample.
+#### 3.14 The OSD as an Objecter Client (Kind 3: copy-get and copy-from)
 
-A sender that has no usable sample for a peer sends it nothing out of band. The data goes
-inline, as for any peer below `umbrella`. The OSD also needs
-`require_osd_release >= umbrella` and, per connection, `SERVER_UMBRELLA`
-(`message-rdma-design.md`, Upgrade). Both ship in the release that introduces the stamp, so
-there is no supported peer that takes descriptors and does not honour it.
-
-**Lender and receiver, per message.** The direction of the transfer decides what is
-fenced, as in 3.2:
-
-| Message | Memory fenced | The peer | Transfer |
-|---|---|---|---|
-| `ECSubRead` (gather) | The primary's window | Shard | The shard writes into it (a push, like a client read) |
-| `ECSubWrite`, `MOSDRepOp` | The primary's staging memory | Shard or replica | The peer reads it (a pull, like a client write) |
-| `MOSDPGPush` (recovery, backfill, a pull's response) | The sender's chunk memory | Receiver | The receiver reads it (a pull) |
-
-The sender stamps each peer's descriptor with its own `s_i` and applies the table of 3.2
-per peer:
-
-| How the attempt to peer `i` ended | Gather window (the peer writes) | Staging or chunk memory (the peer reads) |
-|---|---|---|
-| Descriptor not sent (no sample, or the data went inline) | nothing | nothing |
-| Reply: matching push, declined push, or a read of zero bytes | nothing | nothing (the peer finished its reads before it replied: a commit ack) |
-| Reply, a push attempted but the data came inline, or the CRC or length did not match | `min(p_i + D, s_i + A)` | not applicable |
-| No reply: the gather was cancelled or restarted, the op was abandoned on an interval change, or the peer went down | `s_i + A` | `s_i + A` |
-
-The window or memory is quiet at the maximum over the peers it was shown to, and the waits
-carry the 1% skew margin of 3.8. A reply that arrives after the abandon finds no `ReadOp` or
-op (its tid is gone), so it cannot shorten the wait. The existing mapping from the shard's
-reply to the window state in `handle_sub_read_reply()` is kept; only its outcome, and thus
-the duration of the quarantine, changes:
-
-- *matching push, `push_declined` or zero bytes read:* the existing "released clean"
-  branches (`release(from, true)`);
-- *inline reply that attempted a push, CRC mismatch, overrun:* the existing quarantined
-  branches, now for `min(p + Dr, s + A)` instead of `L + Dr`;
-- *a `ReadOp` destroyed with windows still held (cancel, interval change):* the destructor of
-  `gather_windows_t`, now for `s + A`.
-
-`OSDOobExecutor::release_window(id, quarantine_ms)` keeps its signature. The caller
-computes the remaining time from `quiet_at` at the moment of release, so `osd_ofi.cc` and
-`osd_cuobj.cc` do not change. The shard's push uses `make_bounds()` and so the budget cap
-of 3.9: `p + Dr` holds for the gather only with that change. Without it, the row "a push
-attempted but the data came inline" is `s_i + A`, as for clients.
-
-**A forwarded client window.** `message-rdma-design.md` has the primary forward the client's
-descriptor to the shards, which then write into client memory. The client fences, not the
-primary, so the shard's lease must count from the client's send, not from the primary's.
-The client's `send_stamp` is a value of the primary's raw clock (3.7). The primary converts
-it to its `mnow` (subtracting its `startup_time`) and adds `lb(shard)`. The sum of two lower
-bounds is a lower bound of the sum of the offsets, so the shard's `origin` is still no later
-than the client's send. The primary, which never wrote, adds nothing to its own fence. A shard
-that cannot be calibrated gets the sub-read inline, and the primary relays the data.
-
-**Which OSDs are pinged.** The sender of a descriptor needs a sample for each peer it may
-send to or take one from, in the interval in which it does so. The primary's heartbeat set,
-built by `PeeringState::update_heartbeat_peers()` (`PeeringState.cc:534`), is the union of
-`acting`, `up` and `peer_info`, plus the PG's `probe_targets` while it is peering
-(`PG::with_heartbeat_peers()`, `PG.cc:2500`), and `OSD::maybe_update_heartbeat_peers()`
-adds neighbours and random peers on top (`OSD.cc:6163`). As far as read, the set covers every
-peer of the four messages:
-
-| Peer | Messages | Why it is in the set |
-|---|---|---|
-| Acting shard or replica | gather (acting only, `for_recovery` false), `ECSubWrite`, `MOSDRepOp`, `MOSDPGPush` | `acting` |
-| Backfill target | `ECSubWrite`, `MOSDRepOp`, `MOSDPGPush` | `up`: backfill targets are taken only from `up` (`PeeringState.cc:1829, 1970`) |
-| Async recovery target | the same | `up`: `choose_async_recovery_ec/_replicated()` skip an OSD that is not up (`:2406, :2466`) |
-| A stray chosen into the acting set | the same | `peer_info`: only an OSD with info can be chosen, and `acting_recovery_backfill` is set only once `want == acting` (`:2704`) |
-| A stray or replica that is the source of a pulled object | `MOSDPGPush` to the primary | `peer_info`: `missing_loc` sources come from `peer_info` and `peer_missing` (`PeeringState.cc:3243`, `MissingLoc::add_source_info()`). The source gets its sample from the primary's ping (`got_ping()`), even though it does not ping the primary |
-| `might_have_unfound` before its info arrives | nothing yet | `probe_targets`. It becomes a source only after its log arrives, and by then it is in `peer_info` |
-
-So the set of pinged OSDs does not need to grow. Four points qualify this:
-
-1. *The first sample.* A peer enters the set at the next `OSD::tick()` (about 1 s). Its
-   first ping then goes out at the next wake-up of the heartbeat thread, up to
-   `osd_heartbeat_interval` later, and the width check needs a second exchange. For up to
-   about a round of pings the peer is unsynced and traffic to it is inline. That is safe,
-   and is the OSD form of the first-request rule of 3.8. It matters most when a new primary starts pulling from
-   its sources: the first recovery pushes go inline. Waking `heartbeat_cond` when
-   `_add_heartbeat_peer()` adds a peer shortens it.
-2. *Trimming.* `maybe_update_heartbeat_peers()` trims only entries whose `epoch` is older
-   than the current map and are not neighbours; PG peers are re-added first and are not
-   trimmed. This is a reading of the code, not something the design relies on without a
-   test: the sample age check turns any gap into an inline transfer, not into a violation.
-3. *Replica-side updates.* `proc_replica_log()` does not call `update_heartbeat_peers()`
-   (`PeeringState.cc:3634`); `proc_replica_notify()` does (`:493`). A peer is expected to be
-   in `peer_info` from its notify, but the sender checks for a usable sample rather than
-   for membership, so the case is covered either way.
-4. *Crimson.* does not fully implement the OSD read lease yet, and this lease depends on
-   that code. The missing code will need to be added, before Crimson will be able to
-   perform RDMAs between OSDs. Without this code, OSDs will withold descriptors.
-
-**A sample taken before the sender's map shows the restart.** A sender whose map still has
-the old `up_from` of a peer accepts a sample from the old instance, but its messages are
-addressed to the old instance's address and do not reach the new one. When the map arrives,
-`up_from` rises and the check of change 3 rejects the old sample.
-
-**Parameters from the map.** The sender takes `L`, `Dr`, `Tol` from its PG's map when it
-builds the message and keeps them for that message's `quiet_at`. The receiver takes them from
-its PG's map when it accepts the message. A change to the values is an interval change for
-every PG, so a message from before it is discarded by a receiver that has it, and a message
-from after it waits at a receiver that does not (3.11). Between the two they are the same
-values, and no transition window is needed.
-
-**Cost.** One more field pair in `HeartbeatStamps` (about 24 bytes per peer), no new
-message and no new timer: the pings already run. The per-message work is one aged lower
-bound, under the `HeartbeatStamps` mutex, per descriptor sent.
-
+When an OSD executes `PrimaryLogPG::_copy_some()` to copy object data from a remote source OSD, the OSD acts as an ordinary RADOS client using its internal `Objecter`:
+- The OSD's Objecter allocates memory from the OSD Arena (one buffer per chunk) and submits the read op with an RDMA token in **early completion mode** (`EARLY_COMPLETION`).
+- The OSD supplies an `rdma_quiet_t` (built from the client-part `quiet_t`) whose `on_quiet` callback frees or recycles the chunk buffer.
+- The remote source OSD receives the request and processes it exactly like any other client op, honouring the lease origin and bounds.
+- If the transfer fails or times out, the OSD's internal Objecter handles fencing according to the rule of 3.2, holding the `rdma_quiet_t` reference until `quiet_at` before running the release callback.
 
 ### Upgrade & Backwards Compatibility
 
@@ -1821,6 +1662,17 @@ plan, not a tuning knob:
 | `mon_rdma_delivery_lease` | 5 s | Cluster RDMA delivery lease populated into `OSDMap::rdma_delivery_lease` |
 | `mon_rdma_delivery_drain` | 3 s | Cluster RDMA delivery drain populated into `OSDMap::rdma_delivery_drain` |
 | `mon_rdma_cutoff_late_tolerance` | 1 s | Cluster cutoff late tolerance populated into `OSDMap::rdma_cutoff_late_tolerance` |
+
+**The cuObject backend needs `L + Dr` to exceed its retry budget.** cuObject cannot cancel a
+posted write, so the backend reserves `CUOBJ_RETRY_BUDGET`, about 2.15 s, at the end of every
+transfer's budget (`rdma-component-design.md` 3.4.1). It refuses a transfer whose budget
+(`L + Dr` from the lease origin, less what has passed) is not more than that, so with the cuObject
+backend `mon_rdma_delivery_lease + mon_rdma_delivery_drain` must be greater than 2.15 s for any
+RDMA to be attempted; below it every transfer is declined, and the OSD answers inline and RGW
+serves over HTTP. The defaults (5 s + 3 s) leave about 5.85 s. `CUOBJ_RETRY_BUDGET` is computed in
+code from two constants, `CUOBJ_ACK_TIMEOUT` (14) and `CUOBJ_RETRY_COUNT` (7). Making those two
+options, and so the budget tunable, is a possible later change; it is not part of this design.
+The mon's own limits (3.11) do not know of this minimum, and libfabric has one of its own.
 
 There is no client or OSD option for the clock calibration: a ping reply (client) or
 heartbeat sample (OSD) is used when its width is below the lease `L`, and the client's ping
@@ -1895,12 +1747,13 @@ Moved and extended from RGW:
   `-ETIMEDOUT` immediately while holding the release object until `s + A`.
 - **OSD-to-OSD lease and fence (3.13).** `test_ec_gather.cc`: a shard that receives a
   sub-read whose `send_stamp` is already past the lease replies inline with
-  `push_declined`; the primary's window is returned with `quiet_at = s + A` when the gather
-  is cancelled, `min(p + Dr, s + A)` after an inline reply that attempted a push, and at
-  once for a matching push, a declined push and a read of zero bytes; a CRC mismatch is
-  quiet at `min(p + Dr, s + A)`, not at an open-ended quarantine. A gather with no
-  peer sample, a sample older than `osd_heartbeat_grace`, a sample whose width is `L` or
-  more (`L` from the PG's map), or a sample from before the peer's current `up_from` lends no
+  `push_declined`. For Kind 1 forwarded tokens: verify primary translates client's stamp to
+  shard's `mnow` using `stamp_for_peer()` and replies only after every forwarded shard replies.
+  For Kind 2 OSD-owned Arena buffers: verify `buffer_rdma_complete(b, outcome)` outcome mapping;
+  clean completions mark only when `needs_rekey()` is true (RUDI), failed completions mark the
+  region, and the Arena worker re-keys the region once in-flight operations reach zero.
+  A gather with no peer sample, a sample older than `osd_heartbeat_grace`, a sample whose width is
+  `L` or more (`L` from the PG's map), or a sample from before the peer's current `up_from` lends no
   window. `HeartbeatStamps` unit tests: the sample time and `up_from` guard on
   `got_ping_reply`, decay of the lower bound at 50 ppm, a reply from the peer's earlier
   incarnation is ignored. Peer coverage: for each of acting, up-only backfill target, async
@@ -1966,12 +1819,13 @@ conversion, and the relay's time to first byte with an inline stripe.
 - Update release notes and `doc/radosgw/s3-rdma.rst`; update the librados API docs. The
   S3-RDMA guide currently says a libfabric provider without delivery-complete writes works
   and that the gateway declines passthrough for 10 minutes; it must say the provider is not
-  supported (R12) and that the OSD does not offer it.
-- `librados-rdma-api-design.md` still lists fencing as caller-owned and plans the lease/drain
-  accessors; it needs a matching revision.
-- `message-rdma-design.md` needs the matching OSD-to-OSD lease and fence rules (3.13): the
-  send stamp in the standardized `rdma_delivery_t`, and the sender's `quiet_at` for staging
-  and gather memory.
+  supported (R12) and that the OSD does not offer it. Update DC target documentation for
+  remote read access and `cuobj_dc_key` security recommendations.
+- Synchronize with companion design documents:
+  - `librados-rdma-api-design.md`: aligns on Objecter-managed fencing, `rdma_quiet_t`, `rdma_advice`, `get_rdma_timing`, and copy-get chunk buffer lifetime.
+  - `rdma-component-design.md`: aligns on module structure, directory targets (`rdma_client`, `rdma_transport`, `rdma_osd`), `DcRegionProvider`, and Arena outcome completion.
+  - `message-rdma-design.md`: aligns on the three kinds of token, `rdma_delivery_t::send_stamp` in receiver's `mnow`, and flow 2 primary reply rule.
+  - `memory-pool.md`: aligns on `buffer_token()` making buffers remote, in-flight tracking, and region re-key on failed outcomes.
 - Related future epics: librbd and CephFS adoption; scatter-gather tokens (noted in the API design).
 
 ---

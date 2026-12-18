@@ -1,9 +1,22 @@
 # Managing Memory for RDMA Operations: the Out-of-Band Arena — Design Document
 
-Design document version 0.3, 18 Nov 2026
+Design document version 0.4, 26 Nov 2026
 
 > **Status:** draft for review. Nothing in this document is implemented except the prototype
 > arena it starts from.
+>
+> **Review update to 0.4 (3.11, Q22 to Q30):** 3.11 is rewritten against `memory-pool.md` and
+> section 14 of `rdma-component-design.md`, which register each region once for peers and have no
+> per-buffer registration, cache of registered buffers or revoke. Q22 is restated as the question of
+> OI-25 of the component design, Q23, Q25, Q26 and Q30 are closed as moot, and Q24 is reworded for the
+> per-initiator registrations. No rule, extension or interface of this document was changed.
+>
+> **Changes from 0.3:** a review note, **3.11**, lists where this document and
+> `rdma-component-design.md` sections 13 and 14 (gather windows replaced by arena buffers with
+> per-buffer access, revoke and a registered-buffer cache) disagree, what each document would
+> have to change, and open questions Q22 to Q30 in 3.8. No rule, extension or interface of this
+> document was changed. The component design assumes that the changes proposed here are not
+> implemented.
 >
 > **Changes from 0.2:** **Extension 3** (an arena that only registers memory that another
 > allocator owns, such as SPDK's, and RDMA tokens for it) is added: the additions to Section 1,
@@ -22,7 +35,7 @@ Design document version 0.3, 18 Nov 2026
 > registration hooks, modelled on SPDK's memory maps, in 3.2), **Extension 2** (an arena
 > over borrowed memory, in 3.9) and **Extension 3** (a registration-only arena, and tokens
 > for memory that another allocator owns, in 3.10). Further extensions are to be added as
-> numbered subsections after 3.10 (3.11 onward) and as new rows in the tables of Section 1;
+> numbered subsections after 3.11 (3.12 onward) and as new rows in the tables of Section 1;
 > the structure below is meant to take them without rewrites.
 >
 > **Companion documents:** `rdma.md` (the commits of the S3-over-RDMA prototype),
@@ -265,7 +278,8 @@ For Extension 3 (design in 3.10):
 - `ofi-rma` (the libfabric RMA library, submodule `src/ofi-rma`, built with
   `WITH_OOB_OFI`). Today its endpoint registers `stage_mem` inside `open()`. Extension 1
   needs it to accept the region later, from a hook, and to keep it so that it can register
-  it again when the endpoint is reopened after a cut-off. That is a change in a library
+  it again for each initiator that it opens, and for an initiator that is reopened after a
+  cut-off (`rdma-component-design.md` 3.4.4.9 and 3.7.4). That is a change in a library
   that is built separately; its version minimum (`ofi-rma>=0.4` in `src/CMakeLists.txt`)
   will rise. Jira: _to be assigned_.
 - The cuObject server library (`cuObjServer::registerBuffer()` and `deRegisterBuffer()`).
@@ -739,12 +753,13 @@ else is externally visible.
 
 ### Risks
 
-- **Risk:** The `ofi-rma` library, built and released separately, has to change; its
-  endpoint also re-registers the staging region when it reopens after a cut-off.
+- **Risk:** The `ofi-rma` library, built and released separately, has to change; the
+  library also registers the arena for each initiator it opens, and again when an
+  initiator is reopened after a cut-off.
   **Likelihood / Impact:** Medium / High (blocks the libfabric transport).
-  **Mitigation:** agree the library API first (milestone); the endpoint keeps its own list
-  of the regions it was given, so the re-registration after a reopen does not need the arena
-  (3.2.6).
+  **Mitigation:** agree the library API first (milestone); the library keeps the `(base, len)`
+  that the hook gave it, so the registration for a new initiator, or after a reopen, does not
+  need the arena (3.2.6).
 - **Risk:** A hook's callback that blocks or re-enters the arena deadlocks startup or
   shutdown.
   **Likelihood / Impact:** Low / High.
@@ -1192,22 +1207,37 @@ needs (so it is destroyed first).
 |---|---|---|---|
 | `OSDCuObj` (`osd_cuobj.cc`) | `m_server->registerBuffer(r.base, r.len)`; store the `rdma_buffer*` by `r.base` | `m_server->deRegisterBuffer(handle)` | `do_init()` calls `subscribe()` where it called `registerBuffer`; `do_shutdown()` resets `m_sub` before `m_server`; `entry->handle` is looked up from the buffer's region (one region: the same value as today) |
 | `RGWCuObjServer` (`rgw_cuobj.cc`) | as above | as above | as above |
-| `OSDOfi` (`osd_ofi.cc`) | `ep->register_staging(r.base, r.len)` | `ep->deregister_staging(...)` | `cfg.stage_mem`/`stage_mem_len` are no longer set. Requires the `ofi-rma` change (Dependencies): the endpoint registers what a hook gives it after `open()`, and keeps the list so that it registers it again when it reopens after a cut-off; `stage_alloc` and `stage_free` stay the arena's `alloc()`/`free()` |
+| `OSDOfi` (`osd_ofi.cc`) | `ep->register_staging(r.base, r.len)` | `ep->deregister_staging(...)` | `cfg.stage_mem`/`stage_mem_len` are no longer set. Requires the `ofi-rma` change (Dependencies): the library registers what a hook gives it after `open()`, once for each initiator, and keeps `(base, len)` so that it registers it again for an initiator that it reopens after a cut-off; `stage_alloc` and `stage_free` stay the arena's `alloc()`/`free()` |
 
 The unchanged parts, for completeness: the gather-window runs (`reserve()` in
 `osd_cuobj.cc`, `osd_ofi.cc`), and the RC session's per-session buffers, as in "Not in
 Scope".
 
-For libfabric the cut-off reopen is the case to design with care: the endpoint closes and
-reopens on a cut-off (see the comment in `osd_ofi.cc` before `Endpoint::open`), and a
-region it registered through a hook has to be registered again, with a new key, as the
-staging buffer's region is today. The endpoint therefore keeps `(base, len)` of every
-region it has been given, and does not depend on the arena for it.
+**One hook call, many registrations.** The component design gives each thread its own
+initiator endpoint (`rdma-component-design.md` 2.5, 3.4.4.9). Under `FI_MR_ENDPOINT` the
+whole-arena registration is made once for each initiator and bound to it, so a hook that is
+called once registers the arena several times, and again whenever an initiator is reset.
+`Hook::register_region()` has no notion of an initiator and is not changed: the library
+keeps the `(base, len)` from the one call, and registers the arena for each new initiator
+itself (OI-30 of the component design). `hooks_mtx` is therefore not held when an
+initiator is created later. That is safe, since the library does not call the arena. The
+remote registration of a region for peers, which the component design makes per region and
+re-keys, belongs to the `RegionProvider` of the component design (`memory-pool.md` 7.6) and
+not to this hook.
+
+For libfabric the cut-off reopen is the case to design with care. A cut-off resets **one
+initiator** and not the target (`rdma-component-design.md` 3.4.4.11), so tokens, which name
+the target, are not affected. The initiator's own registration of the arena is registered
+again, with a new descriptor, as the staging buffer's region is today. The library keeps
+`(base, len)` of every region it has been given, and does not depend on the arena for it.
 
 #### 3.2.7 Interaction with `reserve()` windows
 
 The hook registers the whole region, which includes the run that `reserve()` took for
-gather windows. The transport that lends windows then registers the run **again**, as
+gather windows. (Under the component design there are no windows: the overlap is between
+this local registration and each region's remote registration, and under `FI_MR_ENDPOINT`
+the local one is repeated for each initiator; `rdma-rma-component-design.md` is not the name:
+see `rdma-component-design.md` OI-25.) The transport that lends windows then registers the run **again**, as
 today, with the access flags and per-window keys it needs, which is an overlapping
 registration of the same pages with different keys. This is what the prototype already
 does (the staging registration covers the whole arena, and the window registration of the
@@ -1348,6 +1378,15 @@ registration as before.
 | Q19 | (Extension 3) On each stack we support, does deregistering a registration end its key at once, for operations posted earlier and later (R18)? `ofi_close_revokes_key()` shows that for libfabric it depends on the provider. For verbs: `ibv_dereg_mr()` against operations in flight at the NIC? | Test on each NIC model of the test hardware; the hook refuses where it is false. |
 | Q20 | (Extension 3) How long does one registration take on SPDK's notification path (under its global mutex, on the thread that registers memory), and what does a burst of them at start do? Does SPDK's own NVMe-oF RDMA transport, which registers the same memory with its own protection domain, count twice against the locked-memory limit (Q3), and can the gateway share SPDK's device context? | Measure; the second part needs the owner of the SPDK side. |
 | Q21 | (Extension 3) Is `ofi_rma::Endpoint::window_token(w, offset, len)` formatting only (no NIC call), and may a token name part of a window? RGW only calls it for a whole window (`window_token(w, 0, size)`). | Ask the maintainers of `ofi-rma` (not checked out here). |
+| Q22 | (Component design; the question of OI-25) Can the hook's registration of the whole arena (access 0, made for each initiator under `FI_MR_ENDPOINT`) coexist, on every transport the OSD uses, with the remote registrations of the Arena's regions inside it, which have a different access and key? Does a re-key of a region leave the whole-arena registration alone, and what does the whole-arena registration cost for each initiator? The prototype already overlaps 16 windows with the staging registration (3.2.7). | Test on libfabric (each provider the OSD uses) and on cuObject: `rdma-component-design.md` OI-25 and 3.7.6 item 1; `memory-pool.md` section 11, item 1. |
+| Q23 | **Closed: moot.** It asked how the locked-memory limit counts the overlap with a cache of registered buffers. There is no cache. What remains is the overlap of the whole-arena registration with the region registrations (row 4 of 3.11.2), which is Q3. | None. |
+| Q24 | (Component design) When a libfabric **initiator** closes and reopens after a cut-off (3.2.6), its own registrations (descriptors) of the arena are invalid. What registers them again? | **Answered by the initiator/target split** (`rdma-component-design.md` 3.4.4.9, 3.4.4.11): a cut-off resets one initiator and never the target, so the keys in tokens, and the buffers that are lent, are not affected. The library keeps a descriptor of the arena for each initiator (OI-25 and OI-30 of the component design), and registers it again before the initiator posts anything. |
+| Q25 | **Closed as a separate question.** There is no per-buffer registration. A token for part of a region's window (`RegionProvider::token(reg, addr, len)`, `memory-pool.md` 7.6) is the same question as Q21. | Same answer as Q21. |
+| Q26 | **Closed: moot.** It asked for a release callback for shared buffers, which only a cache of registered buffers needed. Every allocation of `memory-pool.md` is reference counted, and the deleter of `alloc_shared_ptr()` runs `free()` (7.5). | None. |
+| Q27 | (Component design, Extension 3) Is the fence alone enough for a remote-writable region-wide key (3.10.7)? It is not where RUDI is used (UET and slingshot, for memory registered with `IDEMPOTENT_SAFE`; late duplicates, `ofi_rma.h:427-436`). cuObject has none, and neither has libfabric over tcp, shm or verbs. | Confirm with `rdma-component-design.md` 3.7.6 item 3 before Q17 is closed. If a UET or slingshot gateway is wanted, its read path needs a re-key of its own, or registration without `IDEMPOTENT_SAFE`. |
+| Q28 | (Component design) Is `reserve()` removed or kept once the OSD stops calling it? Its tests use it. | Decide with the component design's implementation. |
+| Q29 | (Component design, Extension 2) May a remote-writable buffer, with a region re-key, come from a device-memory arena? The component design does not address it. | Out of scope for the OSD until Q12 is answered. |
+| Q30 | **Closed: moot.** It asked what registration costs per provider, to decide whether a registration per I/O (alternative L) is affordable and whether a cache is needed. The component design has neither. The cost of registering and re-keying a region is a question of its own, in `rdma-component-design.md` 3.7.6 item 5 and OI-25. | None here. |
 
 ### 3.9 Detailed Design — Extension 2: arenas over pre-allocated memory
 
@@ -2062,7 +2101,69 @@ every use of RDMA memory.
 | **O. Make SPDK allocate from a buddy arena** | SPDK allocates from its own heap and registers it; redirecting that is a change to SPDK, and the arena maps ordinary pages, not the huge pages that SPDK needs |
 | **P. No arena** (the simplest solution above) | A second registration path with its own replay, unwinding, order and tests, for the same transports; kept as the fallback if review finds the extension too large |
 
-### 3.11 Extensions 4 to n
+### 3.11 Conflicts with the RDMA component design
+
+This section is a review note, not a design. `rdma-component-design.md` sections 13 and 14 and `memory-pool.md` replace the buddy `Arena` of `src/common/oob_arena.{h,cc}` with a regional pool allocator. They were written on the assumption that **the changes in this document are not implemented**: no hooks, no registration regions, no `access`, no registration-only arenas. Registration is done by the transport backends (the pool-wide local registration) and by a `RegionProvider` (the remote registration of each region). This section lists where that assumption and the proposal built on it disagree with what this document says, what would have to change here if the two documents were both adopted, and what is still unknown. Nothing in Extensions 1 to 3 has been changed because of it.
+
+#### 3.11.1 What the component design asks of the arena
+
+| Item | What the component design proposes | Where (`memory-pool.md`, unless stated) |
+|---|---|---|
+| Gather windows removed | The 16 windows of 8 MiB are replaced by buffers allocated from the Arena with the `remote_rdma` flag; `reserve()` and `unreserve()` are removed | 7.1, 10; component design 14 |
+| One flag, not per-buffer access | `alloc(len, remote_rdma)`; a local buffer needs no registration of its own | 7.1, 7.3 |
+| Remote registration of each region | Each region is registered once for peers through a `RegionProvider` (remote write and remote read). A background thread replaces its key once every peer RDMA into it is over and the region is marked. There is no per-buffer registration, no revoke call, no cache of registered buffers and no buffer quarantine | 1.3, 7.4, 7.6, 7.8 |
+| Local registration | One registration of the whole pool for each backend, made by the backend (once for each initiator under `FI_MR_ENDPOINT`), and never re-keyed | 1.3, 7.6; component design 3.7.4 |
+| Reference-counted allocations | Every allocation is reference counted; `alloc_shared()` is removed, `alloc_shared_ptr()` and `hold()` stay | 7.5, 10 |
+| Admission control | `remote_bytes_max` (`rdma_lent_bytes_max`), a cap on bytes lent for remote access | 2, 7.3 |
+| Unified write job | The client-read and EC-gather writes share one job and sink; no arena change | component design 13 |
+
+These are changes to the `Arena` itself: `memory-pool.md` replaces the buddy allocator and keeps the class name and most of the method names.
+
+#### 3.11.2 Where this document disagrees
+
+| # | This document | Component design | Kind |
+|---|---|---|---|
+| 1 | Section 1, Problem Statement table, row "Gather windows (OSD)": a `reserve()` run registered by the lending transport | There are no windows and no run. Remote-writable memory is ordinary arena buffers, registered once for each region, for peers | Out of date if adopted |
+| 2 | Not in Scope, "Per-buffer registration": it "stays as it is", and a key per buffer is a security property of the RGW transport only | The OSD does not register per buffer. It registers each region of the Arena for peers (EC gather now, inter-OSD pull staging later), and one key covers every buffer of the region. This is accepted because only trusted OSD processes read and write remotely (`memory-pool.md` 1.3) | Scope statement stays true for the RGW transport; the OSD's case is to be added |
+| 3 | Not in Scope, "Gather-window runs": `reserve()` and `unreserve()` are unchanged. 3.2.6 repeats it ("The unchanged parts") | `reserve()` and `unreserve()` are removed from the Arena (`memory-pool.md` 7.1, 10), and the tests that use them (`src/test/common/test_rdma_token.cc`) change with it | Out of date if adopted |
+| 4 | 3.2.7: the hook registers the whole region, including the `reserve()` run, and the lending transport registers the run again with its own keys (overlap, Q3) | No run, and no per-buffer registration: the component design (via `memory-pool.md`) registers each **region** once for peers (a remote registration, re-keyed as a whole) on top of the hook's whole-arena registration, which under `FI_MR_ENDPOINT` is made once for each initiator. The overlap remains, between the whole-arena registration (repeated for each initiator) and a few region registrations, not 16 fixed ones | Changes the size of Q3 (see OI-25 of the component design) |
+| 5 | Q2: should `reserve()` tell the hooks? | Moot: `reserve()` is not used, and the component design registers each region, not each buffer, so no hook has to register per buffer | Question closed |
+| 6 | R16: `access` is a property of the arena and does not change; a hook registers every region for at least that access | Whether a buffer is for peers is chosen at allocation (`remote_rdma`) and differs between buffers of one arena. The remote registration of a region (remote write and remote read, through the `RegionProvider`) covers every buffer in the region, and the pool-wide local registration is made by the backend from `base()` and `size()` (`memory-pool.md` 1.3, 7.6) | Real conflict (model) |
+| 7 | R18 and Q19: deregistering a region ends its key at once (for allocator-none arenas) | The same property is needed for the **re-key of a region**, on the transport the OSD uses: on return from `rekey_region()` the old key fails (`OfiRekey.OldTokenStopsWorking`, `src/ofi-rma/test/test_ofi_rma.cc`), and the re-key can be in place, a re-registration, refused (`-EOPNOTSUPP`) or deferred (`-EINPROGRESS`) | Same question, wider |
+| 8 | 3.10.7 "Reuse of a buffer": with one key for a region there is no per-buffer re-keying, so the **owner of the buffer applies the lease-and-fence rule** (`rgw_rdma_fence.h`), and the arena does not enforce it | For a remote-writable buffer the fence alone is not enough. A late duplicate of a completed write can land after a clean completion on a libfabric UET provider, because it retransmits without connection state (`src/ofi-rma/include/ofi_rma/ofi_rma.h:427-436`), and the fence does not bound that. The component design therefore re-keys the buffer's **region** (lazily, once every buffer of it is declared over; for read tokens as well as write tokens) before the memory is reused, **only where RUDI can be used** (and after a failed or cut-off RDMA on any provider): cuObject has no late duplicates, and neither has libfabric over tcp, shm or verbs (memory is registered without `IDEMPOTENT_SAFE` there), so for them the component design uses the fence alone, as this document does. UET and slingshot, and any provider not on its list, take the re-key | Conflict only where a transport has late duplicates (UET) |
+| 9 | Q17 and 3.10.7: a token with a key for a whole region is acceptable if reviewed; the leaning is "read path first, remote write only" (`ACCESS_REMOTE_WRITE`) | That is the direction that 8 is about: the gateway's read-sink pool is remote-writable, with a key for the whole region and no re-key. The gateway's transport is cuObject or libfabric verbs, neither of which has the late-duplicate risk, so the region-wide key without a re-key is consistent with the component design. A region-wide registration with `IDEMPOTENT_SAFE` on UET or slingshot would not be | Settled for cuObject and verbs; Q17's leaning stands unless a UET or slingshot gateway is wanted |
+| 10 | Not in Scope (Extension 3): a registration for every I/O is out. Alternative L: "the cost of `ibv_reg_mr()` and of pinning for each I/O" is why it is rejected for the gateway | The OSD registers no buffer for an I/O. It registers each region once, and a background thread re-keys it once the peers' RDMA into it is over (`memory-pool.md` 1.3, 7.8). The cost of registering and of re-keying a region is **not measured** (`rdma-component-design.md` 3.7.6, item 5; OI-25), so neither document has data for the size of the cost | Same position; the cost is open |
+| 11 | R10: `reserve()` is refused on a `device_mmio` arena | If `reserve()` goes, R10 has nothing to refuse. Whether a remote-writable buffer may come from a device-memory arena (Extension 2) is not addressed in the component design | Moot, plus an open question (Q29) |
+| 12 | R7: `reserve()` must take a run that lies in one region. R5 lists `reserve()` and `unreserve()` among the calls that take only `mtx` | `reserve()` and `unreserve()` are removed from the Arena (`memory-pool.md` 7.1, 10), so R5 and R7 lose those calls | Wording |
+| 13 | 3.2.6 (OSD, libfabric): the library keeps `(base, len)` of every region it has been given and registers them again for an initiator that it reopens after a cut-off | A reopen is now one initiator's (`rdma-component-design.md` 3.4.4.9, 3.4.4.11). Only that initiator's descriptors of the arena are invalid. The keys in tokens belong to the target and are not touched, so the lent buffers are not affected | Resolved by the initiator/target split (Q24) |
+| 14 | Section 5, related future epics: "hook-driven registration of gather windows (Q2)" | Replaced by the registration of each region through the `RegionProvider` (`memory-pool.md` 7.6); there is no registration of a window or of a buffer | Out of date if adopted |
+
+Row 6 is the one that needs a decision; rows 8 and 9 conflict only for a UET transport. The rest are wording or follow from them.
+
+Rows 4, 8 and 13 were updated for the per-initiator registrations of the component design, and the other rows for region-level registration (`memory-pool.md`).
+
+#### 3.11.3 What each document would have to do
+
+If the two are to be adopted together:
+
+1. **This document, wording only:** rows 1, 2, 3, 4, 5, 10, 12 and 14 above. The Not in Scope bullets say that the OSD registers each region of the Arena for peers through the `RegionProvider` (a key for a whole region, not for a buffer), and that `reserve()` is retained only if something else calls it.
+2. **This document, Extension 3:** record that a registration-only arena with `ACCESS_REMOTE_WRITE` and no re-key depends on the fence alone, which is enough on cuObject and libfabric over tcp, shm and verbs but not where RUDI is used, UET and slingshot (row 8). Q17's "remote write only, first" leaning stands for those transports (row 9).
+3. **The component design:** whether the hook-registered whole-arena region and the remote registrations of the Arena's regions can coexist on every transport the OSD uses, and what the whole-arena registration costs for each initiator (Q22; OI-25 of the component design; `memory-pool.md` section 11, item 1). Row 13 is resolved by the initiator/target split.
+4. **`Arena`:** `memory-pool.md` replaces the buddy Arena, and Extensions 1 to 3 are written against the buddy Arena. If both are adopted, the hooks, regions and `access` of this document have to be put on the new Arena, and a region of this document (the unit of a hook's registration) has to be related to a region of `memory-pool.md` (the unit of a re-key). Neither document settles this.
+
+#### 3.11.4 Open questions raised by the component design
+
+These are in the table of 3.8 as Q22 to Q30.
+
+| Question | Why it matters here |
+|---|---|
+| Q22 | The whole-arena registration against the region registrations (row 4; OI-25 of the component design) |
+| Q23, Q25, Q26, Q30 | Closed as moot: they were about a per-buffer registration and a cache of registered buffers, which section 14 of the component design dropped |
+| Q24 | The initiator reopen (row 13); answered |
+| Q27 | The security question for Extension 3 (rows 8 and 9) |
+| Q28 to Q29 | `reserve()` and device-memory arenas (row 11) |
+
+### 3.12 Extensions 4 to n
 
 _To be added: the remaining extensions to the prototype design. For each: the problem it
 solves (Section 1), what it changes in the interface (a 3.2-style subsection), and any change
@@ -2275,7 +2376,7 @@ To be completed when MVP is reached:
 - Link the DST material (to be written, small).
 - Link the debug guide: the dump fields of 3.5 and the log lines of User Experience.
 - Related future epics: growth of the arena that has the buddy allocator (Extensions 4 to n of
-  this document, when they are listed); hook-driven registration of gather windows (Q2);
+  this document, when they are listed); hook-driven registration of gather windows (Q2; superseded if `rdma-component-design.md` 14 is adopted, see 3.11);
   the call from `bdev_rbd` that carries a token, the `librbd` image-level `_rdma` API and the
   gateway object that owns the NIC (Q15, Q18), with the buffer-reuse rule and its tests;
   narrower keys than a region (Q17);

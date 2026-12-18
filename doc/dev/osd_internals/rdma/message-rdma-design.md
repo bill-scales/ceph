@@ -98,7 +98,7 @@ Standardizing RDMA tokens and result structures across Ceph messages provides:
   - PG Recovery & Backfill: [`MOSDPGPush`](src/messages/MOSDPGPush.h:20) (multi-chunk push delivery descriptors `rdma_deliveries`) and [`MOSDPGPushReply`](src/messages/MOSDPGPushReply.h:20) (multi-chunk push commit results `rdma_results`). Note: [`MOSDPGPull`](src/messages/MOSDPGPull.h:21) remains a pure metadata control request carrying no payload data and requires no RDMA structures.
 - End-to-end CRC generation, combining, and propagation rules for both Read (Push) and Write (Pull) flows.
 - Multi-op alignment, validation, error handling, and timeout/lease enforcement.
-- The lease and fence for inter-OSD descriptors (Section 3.9): the send stamp in `rdma_delivery_t`, its translation by the OSD heartbeat clock bound, and the sender's fence for gather, staging and push memory. The rules are those of `rdma-lease-and-fencing.md` 3.13.
+- The lease and fence for inter-OSD descriptors (Section 3.9): the send stamp in `rdma_delivery_t` (in receiver's `mnow`; 0 means count from receipt), its translation by the OSD heartbeat clock bound, and the lease and fence rules across the three kinds of token ([`rdma-lease-and-fencing.md` 1.3, 3.13](doc/dev/osd_internals/rdma/rdma-lease-and-fencing.md:200)): Kind 1 forwarded client tokens, Kind 2 OSD-owned Arena buffers (where invalidation and region re-key on failure via `buffer_rdma_complete(outcome)` replaces sender time fences; [`rdma-component-design.md` 3.7.4](doc/dev/osd_internals/rdma/rdma-component-design.md:1900)), and Kind 3 OSD as Objecter client.
 - Safe serialization with trailing optional fields, gating on `require_osd_release >= umbrella` (no new feature bit), and fallback degradation to in-band transmission.
 - Duplicate (resent) write handling: new `pull_results` fields in `pg_log_entry_t` and `pg_log_dup_t` so a resent pulled write is answered with its original `rdma_result_t` (Section 3.5), and the upgrade rules that make the PG log change safe.
 
@@ -156,6 +156,8 @@ sequenceDiagram
 Note: With support for direct reads it is faster for the client to split read requests and issue one request per OSD, however issuing a read to the primary and having it stage data from other OSDs is still supported. The example here just illustrates how an RDMA token can be forwarded with the data transfer happening from the OSD with the data straight back to the client.
 
 For an Erasure Coded read operation, the Primary OSD receives the client read request containing the client's destination RDMA memory window token. Rather than gathering all shard data back to the Primary and relaying it to the client, the Primary forwards the client RDMA token (with appropriate stripe sub-window offsets) directly to each EC Shard OSD via [`MOSDECSubOpRead`](src/messages/MOSDECSubOpRead.h:22). Each EC Shard OSD reads its stripe chunk from local storage and performs an RDMA Write directly into the Client's destination memory window. The shards return chunk CRCs and landing confirmations to the Primary via [`MOSDECSubOpReadReply`](src/osd/ECMsgTypes.h:149), and the Primary combines the CRCs and completes the client request via [`MOSDOpReply`](src/messages/MOSDOpReply.h:56).
+
+**Primary Reply Rule for Forwarded Client Tokens:** The Primary OSD sends `MOSDOpReply` to the client only after *every* forwarded shard has replied (or timed out / errored). The primary combines the chunk CRCs via `ceph::rdma::fold_crc32c_ranges()` / `fold_crc64_ranges()` into the single authoritative `rdma_result_t`. If any shard fails, times out, or returns `FLAG_DECLINED`, the primary either falls back (e.g. reading missing chunks inline or serving from primary) or returns an error result; it never acknowledges completion before all forwarded shards have finished their remote writes. Note that Fast Read (`fast_read`) does not forward client tokens; fast read requests read inline or through the primary gather flow.
 
 ```mermaid
 sequenceDiagram
@@ -221,7 +223,7 @@ Cluster administrators configure out-of-band RDMA transports via standard Ceph c
 
 ### Limitations
 
-- **Memory Registration Lifetime:** Client memory windows must remain registered and unchanged until the request reply is received or the delivery lease plus transport drain time (counted from the send, `rdma-lease-and-fencing.md` 3.2 and 3.9) expires. The same holds between OSDs for the memory a sender advertises (gather windows, staging buffers, push buffers): the sender keeps it until its `quiet_at` (Section 3.9).
+- **Memory Registration Lifetime:** Client memory windows must remain registered and unchanged until the request reply is received or the delivery lease plus transport drain time (counted from the send, `rdma-lease-and-fencing.md` 3.2 and 3.9) expires. The same holds between OSDs for the memory a sender advertises (gather buffers, staging buffers, push buffers): the sender keeps it until its `quiet_at` (Section 3.9).
   - *Permanent design choice:* Required by the asynchronous hardware nature of RDMA.
 - **Client Transport Compatibility:** Both communicating endpoints must share a common RDMA transport provider (e.g., `verbs;ofi_rxm` or `cuobj`).
   - *Permanent design choice:* Transports negotiate capabilities; mismatched endpoints automatically fall back to standard TCP inline messages.
@@ -311,8 +313,8 @@ The table below details all bulk data messages, comparing their legacy state, pr
 |---|---|---|---|---|
 | **`MOSDOp`** | Client $\rightarrow$ Primary OSD requests (Reads, Writes, Multi-ops) | Payload in `data` bufferlist; partitioned via `split_osd_op_vector_in_data()`. | Added trailing dense `std::vector<delivery_t>` with `FLAG_PULL`. | **Standardized Sparse Multi-Op:** `std::vector<std::optional<rdma_delivery_t>> rdma_deliveries` aligned 1:1 with `ops`. Gated by `require_osd_release >= umbrella`. Opcode determines direction (pull for writes, push for reads). Supports `FLAG_WANT_CRC`, `rdma_crc_type_t`, and `FLAG_PRIOR_SETTLED`. |
 | **`MOSDOpReply`** | Primary OSD $\rightarrow$ Client replies (Read data, Write acks) | Read payload returned in `data` bufferlist; partitioned via `split_osd_op_vector_out_data()`. | Added trailing dense `std::vector<oob_result_t>`. | **Standardized Sparse Multi-Op:** `std::vector<std::optional<rdma_result_t>> rdma_results` aligned 1:1 with `ops`. Delivers byte counts, landed/declined flags, single unified CRC, and `vector<rdma_crc_range_t>`. |
-| **`MOSDECSubOpRead`** / `ECSubRead` | Primary OSD $\rightarrow$ EC Shard OSD (read subchunk/gather) | Shard read data requested without tokens; data returned inline. | Added ad-hoc `std::string push_token` in `ECSubRead`. | **Standardized Single-Op:** Embed `std::optional<rdma_delivery_t> rdma_delivery` in `ECSubRead`. Allows specifying destination gather window or forwarding client window directly, offset, and requested CRC type. |
-| **`MOSDECSubOpReadReply`** / `ECSubReadReply` | EC Shard OSD $\rightarrow$ Primary OSD (returned subchunk) | Shard data returned inline in `buffers_read` map. | Added ad-hoc `pushed` extent map, `uint32_t pushed_crc`, and `bool push_declined`. | **Standardized Single-Op:** Embed `std::optional<rdma_result_t> rdma_result` in `ECSubReadReply`. Unifies pushed extents, unified CRC, and settled flags. |
+| **`MOSDECSubOpRead`** / `ECSubRead` | Primary OSD $\rightarrow$ EC Shard OSD (read subchunk/gather) | Shard read data requested without tokens; data returned inline. | Added ad-hoc `std::string push_token` in `ECSubRead`. | **Standardized Single-Op:** Embed `std::optional<rdma_delivery_t> rdma_delivery` in `ECSubRead`. The token names either a **gather buffer** (a `REMOTE_WRITE` arena buffer that the primary allocated for this shard, `rdma-component-design.md` 14) or the client's window, forwarded directly. Carries the offset and requested CRC type. |
+| **`MOSDECSubOpReadReply`** / `ECSubReadReply` | EC Shard OSD $\rightarrow$ Primary OSD (returned subchunk) | Shard data returned inline in `buffers_read` map. | Added ad-hoc `pushed` extent map, `uint32_t pushed_crc`, and `bool push_declined`. | **Standardized Single-Op:** Embed `std::optional<rdma_result_t> rdma_result` in `ECSubReadReply`. It carries the byte count, the unified CRC and the settled flags (`FLAG_LANDED`, `FLAG_DECLINED`). It does **not** say which object extents were pushed, because `rdma_result_t` has no object offsets: the reply keeps its own extent map for that (`pushed`, as in the prototype), next to `rdma_result`. See 3.3 item 10 for the CRC form. |
 | **`MOSDECSubOpWrite`** / `ECSubWrite` | Primary OSD $\rightarrow$ EC Shard OSD (write subchunk/parity) | Full encoded shard data serialized in `ObjectStore::Transaction t` bufferlist. | In-band only. | **Standardized Single-Op:** Add `std::optional<rdma_delivery_t> rdma_delivery` in `ECSubWrite`. EC shard pulls stripe payload directly from primary OSD staging memory via RDMA Read. |
 | **`MOSDECSubOpWriteReply`** / `ECSubWriteReply` | EC Shard OSD $\rightarrow$ Primary OSD (write commit ack) | Simple commit/applied booleans and `last_complete` eversion. | In-band only. | **Standardized Single-Op:** Add `std::optional<rdma_result_t> rdma_result` in `ECSubWriteReply` confirming pulled byte count, landed status, and CRC verification. |
 | **`MOSDRepOp`** | Primary OSD $\rightarrow$ Replicated OSDs (replica write transaction) | Write transaction and raw object data serialized in `txn_payload` / `middle` buffer. | In-band only. | **Standardized Single-Op:** Add `std::optional<rdma_delivery_t> rdma_delivery` to `MOSDRepOp`. Replica pulls transaction payload directly from primary memory via RDMA Read. |
@@ -333,6 +335,11 @@ The table below details all bulk data messages, comparing their legacy state, pr
 6. **Performance Counter Segmentation & Renaming:** Replaces the single generic `osd_oob` counter group with two dedicated domains (`osd_rdma_client` and `osd_rdma_peer`), renamed to adhere to standard Ceph naming conventions (`op_rdma_*` and `subop_rdma_*`).
 7. **Logging and Trace Prefixes:** Standardized debug logging prefix from `oob:` to `rdma:`.
 8. **Dedicated PG Log Field for the Pull Result:** Replaces the prototype's use of `pg_log_entry_t::op_returns` (storage tied to `RETURNVEC`, several code paths, `update_log_only` not covered; see Section 1) with a `pull_results` field in `pg_log_entry_t` (v16) and `pg_log_dup_t` (v3), filled by one helper and independent of `RETURNVEC` (Section 3.5).
+9. **One Write Job for Client Reads and EC Gather:** The OSD runs the RDMA write of a client read and of an `ECSubRead` push through one job and one sink interface, in place of two job classes (`rdma-component-design.md` 13). The messages do not change for this. `rdma_delivery_t` and `rdma_result_t` already describe both, and the sink decides where the reply goes (`MOSDOpReply` or `ECSubReadReply`).
+10. **Gather Buffers Replace Gather Windows:** The destination of an `ECSubRead` push is an Arena buffer that the primary allocates with remote-write access via `Arena::alloc()` and exposes via `buffer_token()` ([`rdma-component-design.md` 3.7.4](doc/dev/osd_internals/rdma/rdma-component-design.md:1900), [`memory-pool.md` 7.4](memory-pool.md:440)). On completion or failure, the primary calls `buffer_rdma_complete(outcome)`. Consequences for this document:
+    - The token in `ECSubRead::rdma_delivery` names a buffer of the size the primary asked for, and `base_offset` is relative to it. The shard sees no difference.
+    - After a `LANDED` reply the primary checks the CRC and uses the data in place. On completion or error, `buffer_rdma_complete(outcome)` is invoked. If an error or lease expiry occurs, or on backends requiring key revocation on release, the buffer's region is marked `PENDING_REKEY` and quarantined until re-keyed. No time fence or copying out to fence applies to OSD-owned Arena buffers.
+    - The CRC that the shard returns for a gather push is the CRC-32C of the pushed bytes. The production design uses the canonical form for every `rdma_result_t`.
 
 ---
 
@@ -361,7 +368,7 @@ struct rdma_delivery_t {
   uint64_t base_offset = 0;                         // Offset relative to token window start
   uint32_t flags = 0;                               // FLAG_* bitmask
   rdma_crc_type_t crc_type = rdma_crc_type_t::NONE; // Active CRC type requested
-  int64_t send_stamp = 0;                           // Lease origin in the receiver's clock; 0 = absent (see 3.9)
+  int64_t send_stamp = 0;                           // Lease origin in the receiver's mnow; 0 = count from receipt (see 3.9)
 
   bool empty() const { return token.empty(); }
 
@@ -568,21 +575,20 @@ graph TD
 
 #### 3.9 Lease and Fence Between OSDs
 
-Inter-OSD descriptors use the same lease and fence as client descriptors. The full argument, the heartbeat changes and the per-message tables are in `rdma-lease-and-fencing.md` 3.13; this section states what the message layer must carry and obey.
+Inter-OSD descriptors follow the rules defined in [`rdma-lease-and-fencing.md` 1.3 and 3.13](doc/dev/osd_internals/rdma/rdma-lease-and-fencing.md:200). The lease and fence behavior depends on the kind of token:
 
-| Rule | Between client and OSD | Between OSDs |
-|---|---|---|
-| Stamp | `s + lb`, a reading of the OSD's clock (3.8 of the librados design) | `mnow + lb(peer)`, a reading of the peer's `mnow`, in `rdma_delivery_t::send_stamp` |
-| Receiver's lease origin | `min(received, send_stamp)` | `min(received, startup_time + send_stamp)` |
-| Calibration | `MOSDClockPing`, per session | The OSD heartbeat (`HeartbeatStamps`), per peer, with an age (50 ppm), an incarnation check (`sample_up_from >= up_from`) and a width limit (`osd_rdma_clock_max_width`) |
-| Without a usable calibration | Descriptors withheld | The same: the sender puts the data in the message |
-| Sender's fence | The client's `quiet_at` | The sender's `quiet_at`, per peer and per window, from the table of 3.2 of the librados design |
-| Parameters | `L`, `Dr`, `Tol` from the `OSDMap`, captured per attempt | The same, from the PG's map, captured per message |
+| Kind | Description | Lease & Fence Rule | Clock & Stamping |
+|---|---|---|---|
+| **Kind 1: Forwarded client token** | EC direct read: primary forwards client destination token to shards (Flow 2) | Client-side lease and fence apply ([`rdma-lease-and-fencing.md` 3.2, 3.8](doc/dev/osd_internals/rdma/rdma-lease-and-fencing.md:310)). Primary sends `MOSDOpReply` only after all shards reply. | `send_stamp` carries client stamp; receiver origin is `min(received, send_stamp)`. |
+| **Kind 2: OSD-owned Arena buffer** | `ECSubRead` gather, `ECSubWrite`, `MOSDRepOp`, `MOSDPGPush` staging/gather buffers | Invalidation and region re-key on failure via `buffer_rdma_complete(outcome)` ([`rdma-component-design.md` 3.7.4](doc/dev/osd_internals/rdma/rdma-component-design.md:1900), [`memory-pool.md` 7.4](memory-pool.md:440)). No time fence (`quiet_at`) applies. | No stamp required (`send_stamp = 0`); receiver counts lease from receipt. |
+| **Kind 3: OSD as Objecter client** | `PrimaryLogPG::_copy_some()` reading from another OSD via `Objecter` | Objecter-managed client lease and fence ([`rdma-lease-and-fencing.md` 3.14](doc/dev/osd_internals/rdma/rdma-lease-and-fencing.md:1670), [`librados-rdma-api-design.md` 3.4.1](doc/dev/osd_internals/rdma/librados-rdma-api-design.md:440)). Uses `rdma_quiet_t`. | `send_stamp` carries OSD-client stamp in target's `mnow`. |
 
-- **`send_stamp` is optional and absent from old senders.** A value of 0 means "count from receipt", which is today's behaviour. A receiver always applies `min(received, stamp)`, so a stamp can only shorten a lease.
-- **Per-message fence.** `ECSubRead` (gather): the primary holds each lent window until `quiet_at`, not for `L + Dr` from its release. `ECSubWrite`, `MOSDRepOp`: the primary keeps its staging memory until the latest `quiet_at` over the peers that were sent a descriptor. `MOSDPGPush`: the pushing OSD keeps the chunk buffers until `quiet_at` of the target; in the pull direction (`MOSDPGPull` then `MOSDPGPush` to the primary) the pull-response source is the sender and fences its push memory the same way. A reply that reports the pull `FLAG_LANDED` or `FLAG_DECLINED` ends the wait for that peer at once; no reply holds to `s + A`.
-- **Which peers have a calibration.** Every peer that can be sent or asked for one of these messages is already in the heartbeat set (`PeeringState::update_heartbeat_peers()`: acting, up, `peer_info`, and the probe targets while peering). Backfill and async-recovery targets are in `up`; strays used as read or pull sources are in `peer_info`. The set of OSDs that are pinged does not change. The first sample for a peer that has just joined the set can take about a second; descriptors are withheld until it arrives.
-- **A change to the values is an interval change.** The monitor publishes a change to the lease, drain or tolerance as one `OSDMap` epoch `E` in which every pool gets `last_force_op_resend = E`, and every PG starts a new interval (`rdma-lease-and-fencing.md` 3.11). A message built before `E` is discarded by a PG that has `E` (`can_discard_replica_op()`); a message built after `E` is held by a PG that does not have it, because the sender's `min_epoch` is `same_interval_since` or `last_peering_reset`, both at least `E`. So the sender and the receiver always count with the same values, and no message carries them or a map epoch beyond the existing `map_epoch` and `min_epoch`. The receiver reads the values from the PG's own map when it accepts the message, not from the OSD's newest map.
+##### Summary of Rules
+- **`send_stamp` is in receiver's `mnow`:** A value of 0 means "count from receipt". When non-zero, the receiver applies `min(received, startup_time + send_stamp)`. A stamp can only shorten a lease, never extend it.
+- **Kind 2 Buffers use Re-Key, not Time Fences:** For OSD-owned Arena buffers, the sender does not maintain a `quiet_at` timer. The buffer remains active until `buffer_rdma_complete(outcome)` is called upon reply or failure. If a transfer fails or times out, the buffer's region enters `PENDING_REKEY` and is re-keyed before any reuse.
+- **Calibration & Heartbeat Set:** For stamped inter-OSD descriptors (Kind 1 forwarding or Kind 3), clock bounds are obtained from OSD heartbeats (`HeartbeatStamps`), per peer, with an age check (50 ppm) and incarnation check (`sample_up_from >= up_from`). The limit is `L` ([`rdma-lease-and-fencing.md` 3.13](doc/dev/osd_internals/rdma/rdma-lease-and-fencing.md:1640)). Every peer that can be sent or asked for one of these messages is in the heartbeat set (`PeeringState::update_heartbeat_peers()`).
+- **A change to the values is an interval change:** The monitor publishes a change to the lease, drain or tolerance as one `OSDMap` epoch `E` in which every pool gets `last_force_op_resend = E`, and every PG starts a new interval ([`rdma-lease-and-fencing.md` 3.11](doc/dev/osd_internals/rdma/rdma-lease-and-fencing.md:1580)).
+- **Proxied Operations:** An operation redirected or proxied through an OSD does not execute RDMA across proxy hops; it is served inline, and the RDMA result reports `FLAG_DECLINED` (or fails with `-EOPNOTSUPP` if write payload was not provided inline).
 
 ---
 
@@ -620,8 +626,8 @@ The design changes two things that must survive a rolling upgrade: the messenger
 |---|---|---|---|
 | `oob_client_transports` | `std::string` | `""` | Comma-separated list of enabled client RDMA transports (e.g., `"verbs_ofi_rxm, cuobj, rc"`). |
 | `oob_cluster_transport` | `std::string` | `""` | Dedicated RDMA transport for inter-OSD cluster traffic (e.g., `"verbs_ofi_rxm"`). |
-| `osd_rdma_clock_max_width` | `std::chrono::milliseconds` | `50` | A heartbeat clock sample whose upper minus lower bound is wider is not used to stamp an inter-OSD descriptor (Section 3.9). Dev level. |
 | `rgw_rdma_token_allow_anonymous`| `bool` | `false` | Security toggle: allow anonymous S3 requests to supply RDMA tokens. |
+| `osd_ofi_force_idempotent_safe` | `bool` | `false` | Test only (dev level, at start-up). Register every remote-writable libfabric buffer with `IDEMPOTENT_SAFE` and re-key it, on any provider, so that those paths run where there is no hardware that uses RUDI. It never disables the safe path ([`rdma-component-design.md` 3.7.4](doc/dev/osd_internals/rdma/rdma-component-design.md:1900)). |
 
 The delivery lease, drain and late tolerance are cluster-wide `OSDMap` fields populated by `mon_rdma_delivery_lease`, `mon_rdma_delivery_drain` and `mon_rdma_cutoff_late_tolerance` (`rdma-lease-and-fencing.md` 3.11). They replace the per-OSD `osd_rdma_delivery_lease` option of the prototype. Changing any of them re-peers every PG and force-resends every client op (Section 3.9), so it is an operator action to plan, not a tuning knob.
 
@@ -685,7 +691,7 @@ The following test suites authored during prototype development must be updated 
 |---|---|---|
 | [`src/test/common/test_rdma_token.cc`](src/test/common/test_rdma_token.cc) | Tests dense `delivery_t` and `oob_result_t` with `FLAG_PULL` and dual CRC fields. | Update to test canonical `rdma_delivery_t`, `rdma_result_t`, `rdma_crc_type_t`, `FLAG_WANT_CRC`, `FLAG_PRIOR_SETTLED`, and removal of `FLAG_PULL`. |
 | [`src/test/osdc/test_rdma_delivery.cc`](src/test/osdc/test_rdma_delivery.cc) | Encodes dense descriptor vectors in `MOSDOp`. | Update for sparse `std::vector<std::optional<rdma_delivery_t>> rdma_deliveries`, `require_osd_release >= umbrella` gating, and `FLAG_PRIOR_SETTLED` retry semantics. |
-| [`src/test/osd/test_ec_gather.cc`](src/test/osd/test_ec_gather.cc) | Tests ad-hoc `push_token` and `pushed_crc` in `ECSubRead` / `ECSubReadReply`. | Refactor to construct and decode `std::optional<rdma_delivery_t> rdma_delivery` and `std::optional<rdma_result_t> rdma_result`. |
+| [`src/test/osd/test_ec_gather.cc`](src/test/osd/test_ec_gather.cc) | Tests ad-hoc `push_token` and `pushed_crc` in `ECSubRead` / `ECSubReadReply`. | Refactor to construct and decode `std::optional<rdma_delivery_t> rdma_delivery` and `std::optional<rdma_result_t> rdma_result`, with the `pushed` extent map beside it. Replace the window tests with gather-buffer tests (4.3 item 6). |
 | [`src/test/osd/test_oob_read_delivery.cc`](src/test/osd/test_oob_read_delivery.cc) & [`test_oob_pull.cc`](src/test/osd/test_oob_pull.cc) | Uses prototype descriptor naming and dense result arrays. | Update to parse sparse `std::optional<rdma_result_t>` structures and unified 64-bit CRC returns. |
 | [`src/test/osd/test_oob_pull.cc`](src/test/osd/test_oob_pull.cc) (`DupReportsThePull`, `keep_pull_records` tests) | Encodes and decodes the prototype pull record with separate `crc64` / `crc32c` and the old `FLAG_CRC64NVME` / `FLAG_CRC32C` bits. | Replace the `op_returns`-based record with the `pull_results` field and sparse `std::optional` deliveries; remove the tests of `keep_pull_records()`'s `op_returns` alignment and `RETURNVEC` modes. See Section 4.3, item 5. |
 | `qa/standalone/osd/osd-oob-resend.sh` | Tests dropped connection retries with legacy flags. | Update assertions to verify that retries without `FLAG_PRIOR_SETTLED` return explicit `FLAG_DECLINED` results with inline payload fallback. |
@@ -710,8 +716,8 @@ The following new test suites must be implemented as part of this message design
 4. **Inter-OSD Lease and Fence Tests (`test_ec_gather.cc`, `test_oob_xfer.cc`, a `HeartbeatStamps` test):** covers Section 3.9.
    - **Stamp Codec:** Round-trip `rdma_delivery_t::send_stamp` in all six single-op and multi-op messages; a decoder that predates the field reads `0` and counts from receipt.
    - **Origin:** A shard that receives a sub-read, write, rep-op or push stamped before its receipt counts the lease from the stamp; a stamp later than receipt is ignored.
-   - **Heartbeat Sample:** No sample, a sample older than `osd_heartbeat_grace`, a sample wider than `osd_rdma_clock_max_width`, and a sample from before the peer's current `up_from` each give no descriptor; the data goes inline.
-   - **Sender's Fence:** A gather window released after a matching, declined or zero-byte reply is free at once; after an inline reply following an attempted push, or a CRC mismatch, it is held to `min(p + Dr, s + A)`; after no reply to `s + A`. A late sub-read for a window that was reused declines.
+   - **Heartbeat Sample:** No sample, a sample older than `osd_heartbeat_grace`, a sample with invalid bounds, and a sample from before the peer's current `up_from` each give no descriptor; the data goes inline.
+   - **Sender Invalidation & Completion:** A gather buffer released after a matching, declined or zero-byte reply is freed at once via `buffer_rdma_complete(outcome)`; after an inline reply following an attempted push, CRC mismatch, or timeout, `buffer_rdma_complete` marks the region `PENDING_REKEY` and initiates region re-key. Kind 1 and Kind 3 descriptors follow their respective client-side fence timers.
    - **Parameter Change:** An `OSDMap` epoch `E` that changes a value sets `last_force_op_resend = E` on every pool and starts a new interval in every PG. A descriptor-bearing message built before `E` is discarded by a PG that has `E`; one built after it is held by a PG that does not; an op sent before `E` is dropped and resent by the Objecter with a new stamp. The first publication of the fields is not a change, and nothing is compared below `umbrella`.
    - **Coverage of the Heartbeat Set:** A backfill target, an async-recovery target and a stray that is a recovery source each have a sample before the first descriptor is sent to them.
 5. **Duplicate-Write / PG Log `pull_results` Tests (`src/test/osd/test_oob_pull.cc`, extending `DupReportsThePull`):** covers the design in Section 3.5 and the upgrade rules in "Upgrade & Backwards Compatibility".
@@ -726,6 +732,16 @@ The following new test suites must be implemented as part of this message design
    - **Dencoder Corpus:** Add `pg_log_entry_t` (v16) / `pg_log_dup_t` (v3) corpus instances carrying `pull_results`, and verify decoding of the previous versions (field empty). See [`ceph-dencoder/osd_types.h:31-32`](src/tools/ceph-dencoder/osd_types.h:31).
    - **Upgrade Gate:** Verify that the monitor refuses `osd require-osd-release umbrella` while an up OSD lacks `SERVER_UMBRELLA`; that after the bump it refuses the boot of an OSD lacking `SERVER_UMBRELLA` (covered by the upstream fix and its tests; only an integration check is needed here); that the Objecter sends no descriptors before the bump; and, in an upgrade suite, that a write issued before the bump and resent after it is answered with the "no result stored" fallback.
    - **Crimson:** Verify the Crimson OSD encodes, decodes and preserves the new log versions and message fields (it uses `op_returns` in `crimson/osd/pg.cc` and `ops_executer.cc`), answers RDMA reads and inter-OSD requests in-band with `FLAG_DECLINED`, and fails a pulled write with `-EOPNOTSUPP`. Verify a classic OSD decodes a Crimson-replicated log entry carrying `pull_results`.
+6. **Gather Buffer and Shared Write Job Tests (`test_ec_gather.cc`, `test_oob_read_delivery.cc`):** covers 3.3 items 9 and 10 and `rdma-component-design.md` 13 and 14.
+   - **Buffer Completion & Outcome Handling:** After the reply, `buffer_rdma_complete(outcome)` runs. On successful landing, data is checked and used. On error/timeout, the buffer's region enters `PENDING_REKEY` and is re-keyed before reuse.
+   - **No Revoke Needed on Success (cuObject; libfabric `tcp`, `shm`, `verbs`):** After a `LANDED` reply the data is checked and used in place with no revoke, and releasing the buffer (the last `ptr` reference) does not re-key. The buffer is registered without `IDEMPOTENT_SAFE`.
+   - **Provider Match (a unit test on the function, no endpoint):** `tcp`, `shm`, `verbs` and `verbs;ofi_rxm` do not need the revoke on success; `uet`, a slingshot name, `efa`, an unknown name, `verbs_x` and the empty string do. With `osd_ofi_force_idempotent_safe` set, every name needs it, and registration sets bit 63 of the requested key (`IDEMPOTENT_SAFE`) on `tcp` and `shm`.
+   - **Re-key on Failure:** Where `buffer_rdma_complete()` reports failure/timeout, the region is quarantined and re-keyed before subsequent reuse.
+   - **Re-key Outcomes:** In place, re-registered, `-EOPNOTSUPP` (held for `key_quarantine_ms`) and `-EINPROGRESS` (`needs_rekey`, re-keyed again before the next use).
+   - **Registered-Buffer Cache:** Hit, miss, eviction when `Arena::alloc()` fails, the cap on cached bytes, and a quarantined buffer that returns to the cache only when its time has passed.
+   - **Admission:** Over `rdma_lent_bytes_max` the shard replies inline.
+   - **One Job, Two Sinks:** The same job class produces `MOSDOpReply` for a client read and `ECSubReadReply` for a sub-read, with the same declined, landed and error results.
+   - **CRC Form:** The CRC in a gather reply is the form that the primary expects (3.3 item 10).
 
 ### 4.4 Scope of Testing for Newly Standardized Messages
 
@@ -814,7 +830,7 @@ struct ECSubRead {
   pg_shard_t from;
   ceph_tid_t tid;
   std::map<hobject_t, std::list<boost::tuple<uint64_t, uint64_t, uint32_t>>> to_read;
-  std::optional<ceph::rdma::rdma_delivery_t> rdma_delivery;              // Gather window or client target window
+  std::optional<ceph::rdma::rdma_delivery_t> rdma_delivery;              // Gather buffer or client target window
   ...
 };
 
@@ -823,6 +839,7 @@ struct ECSubReadReply {
   pg_shard_t from;
   ceph_tid_t tid;
   std::optional<ceph::rdma::rdma_result_t> rdma_result;                  // Shard delivery outcome & CRC
+  // plus the existing `pushed` extent map: which object extents were pushed (rdma_result_t has no object offsets)
   ...
 };
 
